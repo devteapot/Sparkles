@@ -45,6 +45,8 @@ ALL_MODES = (
     "warm_replay",
     "decode_greedy",
     "decode_sampled",
+    "decode_steady_greedy",
+    "decode_steady_sampled",
     "mixed_stagger",
 )
 DEFAULT_MODES = (
@@ -323,6 +325,7 @@ class RequestMetric:
     t_last_token: float | None = None
     t_end: float = 0.0
     itls_ms: list[float] = field(default_factory=list, repr=False)
+    token_timestamps: list[float] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -442,6 +445,11 @@ class ModeResult:
     health_diff: HealthDiff
     requests: list[RequestMetric] = field(default_factory=list)
     note: str = ""
+    decode_steady_agg_tok_s: float = 0.0
+    steady_overlap_ms: float = 0.0
+    itl_steady_p50_ms: float = 0.0
+    itl_steady_p99_ms: float = 0.0
+    itl_prefill_overlap_p99_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -458,6 +466,8 @@ class ModeResult:
             "prefill_agg_tok_s": round(self.prefill_agg_tok_s, 3),
             "prefill_per_stream_tok_s": round(self.prefill_per_stream_tok_s, 3),
             "decode_agg_tok_s": round(self.decode_agg_tok_s, 3),
+            "decode_steady_agg_tok_s": round(self.decode_steady_agg_tok_s, 3),
+            "steady_overlap_ms": round(self.steady_overlap_ms, 3),
             "decode_per_stream_tok_s": round(self.decode_per_stream_tok_s, 3),
             "ttft_mean_ms": round(self.ttft_mean_ms, 3),
             "ttft_p50_ms": round(self.ttft_p50_ms, 3),
@@ -467,6 +477,9 @@ class ModeResult:
             "itl_p50_ms": round(self.itl_p50_ms, 3),
             "itl_p95_ms": round(self.itl_p95_ms, 3),
             "itl_p99_ms": round(self.itl_p99_ms, 3),
+            "itl_steady_p50_ms": round(self.itl_steady_p50_ms, 3),
+            "itl_steady_p99_ms": round(self.itl_steady_p99_ms, 3),
+            "itl_prefill_overlap_p99_ms": round(self.itl_prefill_overlap_p99_ms, 3),
             "max_gap_ms": round(self.max_gap_ms, 3),
             "finish_reasons": self.finish_reasons,
             "health_diff": self.health_diff.to_dict(),
@@ -889,6 +902,7 @@ class SparklesHttpClient:
             t_last_token=t_last,
             t_end=t_end,
             itls_ms=itls_ms,
+            token_timestamps=token_timestamps,
         )
 
 
@@ -910,10 +924,16 @@ class PromptCalibrator:
         self.overhead_tokens = float(default_overhead_tokens)
         self._tokenize_supported: bool | None = None
         self._calibrated = False
-        self._block_count_cache: dict[tuple[int, str], int] = {}
+        self._block_count_cache: dict[tuple[int, str, int | None], int] = {}
 
     @staticmethod
-    def build_prompt(salt: str, num_blocks: int, bank_idx: int, purpose: str) -> str:
+    def build_prompt(
+        salt: str,
+        num_blocks: int,
+        bank_idx: int,
+        purpose: str,
+        slot_tag: str | None = None,
+    ) -> str:
         bank = _VOCAB_BANKS[bank_idx % len(_VOCAB_BANKS)]
         domains = bank["domain"]
         verbs = bank["verb"]
@@ -928,7 +948,18 @@ class PromptCalibrator:
             f"STREAM-SALT:{salt}\n"
             f"Telemetry archive stream {salt}. Every entry below is a distinct sensor log.\n"
         )
-        if purpose == "decode":
+        if purpose == "decode_steady":
+            tag = slot_tag or "SLOT-000"
+            tag_hash = sum(ord(ch) * (idx + 1) for idx, ch in enumerate(tag))
+            sbank = _VOCAB_BANKS[tag_hash % len(_VOCAB_BANKS)]
+            s_site = sbank["site"][tag_hash % len(sbank["site"])]
+            s_dom = sbank["domain"][(tag_hash // 3) % len(sbank["domain"])]
+            footer = (
+                f"\nTASK [{salt}|{tag}|{s_site}|{s_dom}]: Provide a thorough, structured technical analysis "
+                f"for branch {tag} ({s_site} {s_dom} channel), detailing trends, anomalies, calibration margins, "
+                f"and subsystem dependencies observed in archive {salt}. Write at least 160 words in clear prose."
+            )
+        elif purpose == "decode":
             footer = (
                 f"\nTASK [{salt}]: Provide a thorough, structured technical analysis of the trends, "
                 f"anomalies, calibration margins, and subsystem dependencies observed in archive {salt}. "
@@ -1013,22 +1044,43 @@ class PromptCalibrator:
                 self.tokens_per_block = slope
                 self.overhead_tokens = max(0.0, float(t_small) - 4.0 * slope)
 
-    def blocks_for_target(self, target_tokens: int, purpose: str) -> tuple[int, int | None]:
-        """Return (num_blocks, measured_tokens_or_None) calibrated within ±2% of target_tokens."""
+    def blocks_for_target(
+        self,
+        target_tokens: int,
+        purpose: str,
+        hard_max_tokens: int | None = None,
+    ) -> tuple[int, int | None]:
+        """Return (num_blocks, measured_tokens_or_None) calibrated within ±2% of target_tokens
+        and strictly <= (hard_max_tokens - 128) when hard_max_tokens is set."""
         self.ensure_calibrated()
-        cache_key = (target_tokens, purpose)
+        cache_key = (target_tokens, purpose, hard_max_tokens)
         if cache_key in self._block_count_cache:
             return self._block_count_cache[cache_key], None
 
-        est_blocks = max(1, int(round((target_tokens - self.overhead_tokens) / max(1.0, self.tokens_per_block))))
+        hi_tol = int(math.ceil(target_tokens * 1.02))
+        if hard_max_tokens is not None:
+            safe_hard_hi = max(1, int(hard_max_tokens) - 128)
+            hi_tol = min(hi_tol, safe_hard_hi)
+        aim_tokens = min(target_tokens, hi_tol)
+        lo_tol = min(int(math.floor(target_tokens * 0.98)), int(math.floor(hi_tol * 0.98)))
+
+        if hard_max_tokens is not None:
+            est_blocks = max(
+                1,
+                int(math.floor((aim_tokens - self.overhead_tokens) / max(1.0, self.tokens_per_block))),
+            )
+        else:
+            est_blocks = max(
+                1,
+                int(round((aim_tokens - self.overhead_tokens) / max(1.0, self.tokens_per_block))),
+            )
         measured: int | None = None
 
-        # Refine with /tokenize (fast, no GPU prefill) for every unique (target_tokens, purpose).
+        # Refine with /tokenize (fast, no GPU prefill) for every unique (target_tokens, purpose, hard_max_tokens).
         if self.client is not None and self.use_tokenize and self._tokenize_supported is not False:
-            lo_tol = int(math.floor(target_tokens * 0.98))
-            hi_tol = int(math.ceil(target_tokens * 1.02))
             blocks = est_blocks
-            for _ in range(3):
+            upper_forbidden: int | None = None
+            for _ in range(16):
                 probe_prompt = self.build_prompt(f"CALIB-T{target_tokens}-{purpose}", blocks, 0, purpose)
                 cnt = self.count_prompt_tokens(probe_prompt)
                 if cnt is None:
@@ -1043,8 +1095,32 @@ class PromptCalibrator:
                     eff_tpb = body_toks / max(1.0, float(blocks))
                     if eff_tpb > 1.0:
                         self.tokens_per_block = eff_tpb
-                    new_blocks = max(1, int(round((target_tokens - self.overhead_tokens) / max(1.0, self.tokens_per_block))))
-                    if new_blocks == blocks:
+
+                if cnt > hi_tol:
+                    # NEVER exit while over hi_tol (step down cleanly unless already at 1 block).
+                    upper_forbidden = blocks if upper_forbidden is None else min(upper_forbidden, blocks)
+                    if blocks <= 1:
+                        est_blocks = 1
+                        break
+                    excess_toks = cnt - hi_tol
+                    step_down = max(1, int(math.ceil(float(excess_toks) / max(1.0, self.tokens_per_block))))
+                    prop_blocks = max(
+                        1,
+                        int(math.floor((hi_tol - self.overhead_tokens) / max(1.0, self.tokens_per_block))),
+                    )
+                    new_blocks = min(prop_blocks, max(1, blocks - step_down))
+                    if new_blocks >= blocks:
+                        new_blocks = max(1, blocks - 1)
+                    blocks = new_blocks
+                    est_blocks = blocks
+                else:
+                    new_blocks = max(
+                        1,
+                        int(round((aim_tokens - self.overhead_tokens) / max(1.0, self.tokens_per_block))),
+                    )
+                    if upper_forbidden is not None:
+                        new_blocks = min(new_blocks, max(1, upper_forbidden - 1))
+                    if new_blocks <= blocks:
                         est_blocks = blocks
                         break
                     blocks = new_blocks
@@ -1202,6 +1278,41 @@ def aggregate_mode_metrics(
             else:
                 decode_agg_tok_s = sum(r.stream_decode_tok_s for r in valid_decode)
 
+    # Steady-state concurrent decode window [t_s0 = max(t_first_token), t_s1 = min(t_last_token)]
+    # plus split ITL telemetry (strictly inside [t_s0, t_s1] vs occurring before t_s0 during peer prefill).
+    decode_steady_agg_tok_s = 0.0
+    steady_overlap_ms = 0.0
+    steady_itls_ms: list[float] = []
+    prefill_overlap_itls_ms: list[float] = []
+
+    valid_steady = [r for r in ok_reqs if r.t_first_token is not None and r.t_last_token is not None]
+    if valid_steady:
+        t_s0 = max(r.t_first_token for r in valid_steady if r.t_first_token is not None)
+        t_s1 = min(r.t_last_token for r in valid_steady if r.t_last_token is not None)
+        if t_s1 > t_s0:
+            steady_span_s = t_s1 - t_s0
+            steady_overlap_ms = steady_span_s * 1000.0
+            steady_tok_count = sum(
+                1
+                for r in valid_steady
+                for ts in r.token_timestamps
+                if t_s0 < ts <= t_s1
+            )
+            if steady_tok_count > 0:
+                decode_steady_agg_tok_s = float(steady_tok_count) / steady_span_s
+
+        for r in valid_steady:
+            ts_list = r.token_timestamps
+            if len(ts_list) >= 2:
+                for idx in range(1, len(ts_list)):
+                    t_prev = ts_list[idx - 1]
+                    t_curr = ts_list[idx]
+                    gap_ms = max(0.0, (t_curr - t_prev) * 1000.0)
+                    if t_prev < t_s0:
+                        prefill_overlap_itls_ms.append(gap_ms)
+                    elif t_s1 > t_s0 and t_prev >= t_s0 and t_curr <= t_s1:
+                        steady_itls_ms.append(gap_ms)
+
     finish_reasons: dict[str, int] = {}
     for r in requests:
         key = r.finish_reason if r.finish_reason is not None else ("error" if r.error else "none")
@@ -1242,6 +1353,11 @@ def aggregate_mode_metrics(
         health_diff=health_diff,
         requests=requests,
         note=note,
+        decode_steady_agg_tok_s=decode_steady_agg_tok_s,
+        steady_overlap_ms=steady_overlap_ms,
+        itl_steady_p50_ms=percentile(steady_itls_ms, 50.0),
+        itl_steady_p99_ms=percentile(steady_itls_ms, 99.0),
+        itl_prefill_overlap_p99_ms=percentile(prefill_overlap_itls_ms, 99.0),
     )
 
 
@@ -1257,6 +1373,19 @@ def detect_gaps_and_cliffs(
     """Automated Gap & Cliff Detector over completed matrix cells."""
     findings: list[Finding] = []
     executed = [c for c in cells if c.status in ("OK", "ERROR", "ABORTED_SAFETY")]
+
+    decode_modes = (
+        "decode_greedy",
+        "decode_sampled",
+        "decode_steady_greedy",
+        "decode_steady_sampled",
+    )
+    itl_modes = decode_modes + ("mixed_stagger",)
+
+    def _effective_decode_agg(mres: ModeResult) -> tuple[float, str]:
+        if mres.steady_overlap_ms > 200.0 and mres.decode_steady_agg_tok_s > 0.0:
+            return mres.decode_steady_agg_tok_s, "decode_steady_agg_tok_s"
+        return mres.decode_agg_tok_s, "decode_agg_tok_s"
 
     # Index by (ctx, C)
     cell_map: dict[tuple[int, int], CellResult] = {(c.ctx, c.concurrency): c for c in executed}
@@ -1355,11 +1484,50 @@ def detect_gaps_and_cliffs(
                         ),
                     )
                 )
-            if mname in ("decode_greedy", "decode_sampled", "mixed_stagger") and mres.ok_requests > 0:
-                p99 = mres.itl_p99_ms
-                p50 = mres.itl_p50_ms
+            if mname in itl_modes and mres.ok_requests > 0:
+                p50_ref = mres.itl_steady_p50_ms if mres.itl_steady_p50_ms > 0.0 else mres.itl_p50_ms
+                if mres.itl_prefill_overlap_p99_ms > 0.0:
+                    pre_p99 = mres.itl_prefill_overlap_p99_ms
+                    pre_tail_ratio = (pre_p99 / p50_ref) if p50_ref > 0.0 else 0.0
+                    if pre_p99 >= itl_p99_warn_ms or (
+                        p50_ref > 0.0 and pre_tail_ratio >= itl_tail_mult and pre_p99 >= 50.0
+                    ):
+                        findings.append(
+                            Finding(
+                                severity="MEDIUM" if pre_p99 < itl_p99_warn_ms * 2.0 else "HIGH",
+                                category="PREFILL_INTERFERENCE_ITL_SPIKE",
+                                ctx=cell.ctx,
+                                concurrency=cell.concurrency,
+                                mode=mname,
+                                metric="itl_prefill_overlap_p99_ms",
+                                value=pre_p99,
+                                baseline=p50_ref if p50_ref > 0.0 else itl_p99_warn_ms,
+                                ratio=pre_tail_ratio if p50_ref > 0.0 else None,
+                                message=(
+                                    f"Prefill-interference ITL spike in {mname} at {cell.ctx_label} x C{cell.concurrency}: "
+                                    f"prefill_overlap_p99={pre_p99:.1f} ms (steady_p99={mres.itl_steady_p99_ms:.1f} ms, "
+                                    f"p50={p50_ref:.1f} ms)"
+                                ),
+                            )
+                        )
+
+                use_steady_itl = mres.steady_overlap_ms > 200.0 and mres.itl_steady_p99_ms > 0.0
+                if use_steady_itl:
+                    p99 = mres.itl_steady_p99_ms
+                    p50 = mres.itl_steady_p50_ms if mres.itl_steady_p50_ms > 0.0 else mres.itl_p50_ms
+                    itl_metric = "itl_steady_p99_ms"
+                elif mres.itl_prefill_overlap_p99_ms > 0.0 and mres.itl_steady_p99_ms == 0.0:
+                    # All ITLs were in prefill-overlap phase (no steady overlap); avoid double-flagging as ITL_P99_SPIKE.
+                    p99 = 0.0
+                    p50 = 0.0
+                    itl_metric = "itl_steady_p99_ms"
+                else:
+                    p99 = mres.itl_p99_ms
+                    p50 = mres.itl_p50_ms
+                    itl_metric = "itl_p99_ms"
+
                 tail_ratio = (p99 / p50) if p50 > 0.0 else 0.0
-                if p99 >= itl_p99_warn_ms or (p50 > 0.0 and tail_ratio >= itl_tail_mult and p99 >= 50.0):
+                if p99 > 0.0 and (p99 >= itl_p99_warn_ms or (p50 > 0.0 and tail_ratio >= itl_tail_mult and p99 >= 50.0)):
                     findings.append(
                         Finding(
                             severity="MEDIUM" if p99 < itl_p99_warn_ms * 2.0 else "HIGH",
@@ -1367,13 +1535,13 @@ def detect_gaps_and_cliffs(
                             ctx=cell.ctx,
                             concurrency=cell.concurrency,
                             mode=mname,
-                            metric="itl_p99_ms",
+                            metric=itl_metric,
                             value=p99,
                             baseline=p50 if p50 > 0.0 else itl_p99_warn_ms,
                             ratio=tail_ratio if p50 > 0.0 else None,
                             message=(
                                 f"Elevated ITL tail in {mname} at {cell.ctx_label} x C{cell.concurrency}: "
-                                f"p99={p99:.1f} ms (p50={p50:.1f} ms, max_gap={mres.max_gap_ms:.1f} ms)"
+                                f"{itl_metric}={p99:.1f} ms (p50={p50:.1f} ms, max_gap={mres.max_gap_ms:.1f} ms)"
                             ),
                         )
                     )
@@ -1396,46 +1564,68 @@ def detect_gaps_and_cliffs(
                         )
                     )
 
-        # Sampled vs greedy cliff
-        dg = cell.modes.get("decode_greedy")
-        ds = cell.modes.get("decode_sampled")
-        if dg and ds and dg.decode_agg_tok_s > 0.0 and ds.decode_agg_tok_s > 0.0:
-            ratio = ds.decode_agg_tok_s / dg.decode_agg_tok_s
-            if ratio < sampled_greedy_min_ratio:
-                findings.append(
-                    Finding(
-                        severity="HIGH",
-                        category="SAMPLED_VS_GREEDY_CLIFF",
-                        ctx=cell.ctx,
-                        concurrency=cell.concurrency,
-                        mode="decode_sampled",
-                        metric="decode_agg_tok_s",
-                        value=ds.decode_agg_tok_s,
-                        baseline=dg.decode_agg_tok_s,
-                        ratio=ratio,
-                        message=(
-                            f"Sampled decode cliff at {cell.ctx_label} x C{cell.concurrency}: "
-                            f"sampled={ds.decode_agg_tok_s:.1f} vs greedy={dg.decode_agg_tok_s:.1f} tok/s "
-                            f"({ratio * 100.0:.1f}% < {sampled_greedy_min_ratio * 100.0:.0f}%)"
-                        ),
+        # Sampled vs greedy cliff (both cold-start and steady-state pairs)
+        for greedy_mode, sampled_mode in (
+            ("decode_greedy", "decode_sampled"),
+            ("decode_steady_greedy", "decode_steady_sampled"),
+        ):
+            dg = cell.modes.get(greedy_mode)
+            ds = cell.modes.get(sampled_mode)
+            if dg and ds:
+                if (
+                    dg.steady_overlap_ms > 200.0
+                    and ds.steady_overlap_ms > 200.0
+                    and dg.decode_steady_agg_tok_s > 0.0
+                    and ds.decode_steady_agg_tok_s > 0.0
+                ):
+                    g_val, s_val, m_name = (
+                        dg.decode_steady_agg_tok_s,
+                        ds.decode_steady_agg_tok_s,
+                        "decode_steady_agg_tok_s",
                     )
-                )
+                else:
+                    g_val, s_val, m_name = dg.decode_agg_tok_s, ds.decode_agg_tok_s, "decode_agg_tok_s"
+                if g_val > 0.0 and s_val > 0.0:
+                    ratio = s_val / g_val
+                    if ratio < sampled_greedy_min_ratio:
+                        findings.append(
+                            Finding(
+                                severity="HIGH",
+                                category="SAMPLED_VS_GREEDY_CLIFF",
+                                ctx=cell.ctx,
+                                concurrency=cell.concurrency,
+                                mode=sampled_mode,
+                                metric=m_name,
+                                value=s_val,
+                                baseline=g_val,
+                                ratio=ratio,
+                                message=(
+                                    f"Sampled decode cliff ({sampled_mode} vs {greedy_mode}) at "
+                                    f"{cell.ctx_label} x C{cell.concurrency}: "
+                                    f"sampled={s_val:.1f} vs greedy={g_val:.1f} tok/s "
+                                    f"({ratio * 100.0:.1f}% < {sampled_greedy_min_ratio * 100.0:.0f}%)"
+                                ),
+                            )
+                        )
 
     # 2. Scaling efficiency across concurrency C -> 2*C for each ctx.
     for ctx in ctxs:
         ctx_label = format_ctx_label(ctx)
-        for mname in ("decode_greedy", "decode_sampled", "cold_prefill"):
-            metric_attr = "prefill_agg_tok_s" if mname == "cold_prefill" else "decode_agg_tok_s"
-            avail: list[tuple[int, float]] = []
+        for mname in decode_modes + ("cold_prefill",):
+            avail: list[tuple[int, float, str]] = []
             for conc in concs:
                 cell = cell_map.get((ctx, conc))
                 if cell and mname in cell.modes:
-                    val = float(getattr(cell.modes[mname], metric_attr))
+                    mres = cell.modes[mname]
+                    if mname == "cold_prefill":
+                        val, metric_attr = float(mres.prefill_agg_tok_s), "prefill_agg_tok_s"
+                    else:
+                        val, metric_attr = _effective_decode_agg(mres)
                     if val > 0.0:
-                        avail.append((conc, val))
+                        avail.append((conc, val, metric_attr))
             for idx in range(1, len(avail)):
-                c_prev, v_prev = avail[idx - 1]
-                c_curr, v_curr = avail[idx]
+                c_prev, v_prev, _ = avail[idx - 1]
+                c_curr, v_curr, metric_attr = avail[idx]
                 ratio = v_curr / v_prev
                 if ratio < 1.0:
                     # Allow tiny 5% measurement jitter for compute-saturated cold_prefill.
@@ -1455,11 +1645,11 @@ def detect_gaps_and_cliffs(
                             message=(
                                 f"Negative scaling in {mname} at {ctx_label}: "
                                 f"C{c_curr} ({v_curr:.1f} tok/s) < C{c_prev} ({v_prev:.1f} tok/s), "
-                                f"ratio={ratio:.2f}x"
+                                f"ratio={ratio:.2f}x [{metric_attr}]"
                             ),
                         )
                     )
-                elif mname in ("decode_greedy", "decode_sampled") and c_curr == c_prev * 2 and ratio < scaling_min_ratio:
+                elif mname in decode_modes and c_curr == c_prev * 2 and ratio < scaling_min_ratio:
                     # Flag scaling drop when doubling C fails to reach 1.15x before extreme saturation.
                     sev = "MEDIUM" if c_curr <= 16 else "INFO"
                     findings.append(
@@ -1476,7 +1666,7 @@ def detect_gaps_and_cliffs(
                             message=(
                                 f"Scaling efficiency drop in {mname} at {ctx_label}: "
                                 f"C{c_curr}/C{c_prev} = {ratio:.2f}x ({v_curr:.1f} vs {v_prev:.1f} tok/s, "
-                                f"threshold {scaling_min_ratio:.2f}x)"
+                                f"threshold {scaling_min_ratio:.2f}x) [{metric_attr}]"
                             ),
                         )
                     )
@@ -1484,16 +1674,18 @@ def detect_gaps_and_cliffs(
     # 3. Context cliffs across ctx for each concurrency C.
     for conc in concs:
         # Decode context cliff vs shortest context (prefer 256).
-        for mname in ("decode_greedy", "decode_sampled"):
-            pts: list[tuple[int, float]] = []
+        for mname in decode_modes:
+            pts: list[tuple[int, float, str]] = []
             for ctx in ctxs:
                 cell = cell_map.get((ctx, conc))
-                if cell and mname in cell.modes and cell.modes[mname].decode_agg_tok_s > 0.0:
-                    pts.append((ctx, cell.modes[mname].decode_agg_tok_s))
+                if cell and mname in cell.modes:
+                    val, metric_attr = _effective_decode_agg(cell.modes[mname])
+                    if val > 0.0:
+                        pts.append((ctx, val, metric_attr))
             if len(pts) < 2:
                 continue
-            base_ctx, base_val = pts[0]
-            for ctx, val in pts[1:]:
+            base_ctx, base_val, _ = pts[0]
+            for ctx, val, metric_attr in pts[1:]:
                 ratio = val / base_val
                 if ratio < context_decode_min_ratio:
                     findings.append(
@@ -1503,14 +1695,14 @@ def detect_gaps_and_cliffs(
                             ctx=ctx,
                             concurrency=conc,
                             mode=mname,
-                            metric="decode_agg_tok_s",
+                            metric=metric_attr,
                             value=val,
                             baseline=base_val,
                             ratio=ratio,
                             message=(
                                 f"Decode context cliff in {mname} at {format_ctx_label(ctx)} x C{conc}: "
                                 f"{val:.1f} vs {format_ctx_label(base_ctx)} baseline {base_val:.1f} tok/s "
-                                f"({ratio * 100.0:.1f}% < {context_decode_min_ratio * 100.0:.0f}%)"
+                                f"({ratio * 100.0:.1f}% < {context_decode_min_ratio * 100.0:.0f}%) [{metric_attr}]"
                             ),
                         )
                     )
@@ -1657,48 +1849,97 @@ def render_markdown_report(report: dict[str, Any], cells: list[CellResult], find
                     ),
                 )
             )
+        def _fmt_decode_cell(c: CellResult, mname: str) -> str:
+            if mname not in c.modes:
+                return "—"
+            m = c.modes[mname]
+            if m.ok_requests <= 0:
+                return "ERR"
+            if m.steady_overlap_ms > 0.0 and m.decode_steady_agg_tok_s > 0.0:
+                return (
+                    f"{m.decode_agg_tok_s:,.1f} / steady {m.decode_steady_agg_tok_s:,.1f} "
+                    f"({m.decode_per_stream_tok_s:,.1f})"
+                )
+            return f"{m.decode_agg_tok_s:,.1f} ({m.decode_per_stream_tok_s:,.1f})"
+
         if "decode_greedy" in modes:
             lines.append(
                 _render_2d_table(
-                    "Decode Greedy Aggregate tok/s (per-stream tok/s)",
+                    "Decode Greedy Aggregate / Steady tok/s (per-stream tok/s)",
                     contexts,
                     concurrencies,
                     cell_map,
-                    lambda c: (
-                        f"{c.modes['decode_greedy'].decode_agg_tok_s:,.1f} ({c.modes['decode_greedy'].decode_per_stream_tok_s:,.1f})"
-                        if "decode_greedy" in c.modes and c.modes["decode_greedy"].ok_requests > 0
-                        else ("ERR" if "decode_greedy" in c.modes else "—")
-                    ),
+                    lambda c: _fmt_decode_cell(c, "decode_greedy"),
                 )
             )
         if "decode_sampled" in modes:
             lines.append(
                 _render_2d_table(
-                    "Decode Sampled Aggregate tok/s (per-stream tok/s)",
+                    "Decode Sampled Aggregate / Steady tok/s (per-stream tok/s)",
                     contexts,
                     concurrencies,
                     cell_map,
-                    lambda c: (
-                        f"{c.modes['decode_sampled'].decode_agg_tok_s:,.1f} ({c.modes['decode_sampled'].decode_per_stream_tok_s:,.1f})"
-                        if "decode_sampled" in c.modes and c.modes["decode_sampled"].ok_requests > 0
-                        else ("ERR" if "decode_sampled" in c.modes else "—")
-                    ),
+                    lambda c: _fmt_decode_cell(c, "decode_sampled"),
                 )
             )
-        if any(m in modes for m in ("decode_greedy", "decode_sampled", "mixed_stagger")):
+        if "decode_steady_greedy" in modes:
+            lines.append(
+                _render_2d_table(
+                    "Decode Steady Greedy Aggregate / Steady tok/s (per-stream tok/s)",
+                    contexts,
+                    concurrencies,
+                    cell_map,
+                    lambda c: _fmt_decode_cell(c, "decode_steady_greedy"),
+                )
+            )
+        if "decode_steady_sampled" in modes:
+            lines.append(
+                _render_2d_table(
+                    "Decode Steady Sampled Aggregate / Steady tok/s (per-stream tok/s)",
+                    contexts,
+                    concurrencies,
+                    cell_map,
+                    lambda c: _fmt_decode_cell(c, "decode_steady_sampled"),
+                )
+            )
+        if any(
+            m in modes
+            for m in (
+                "decode_greedy",
+                "decode_sampled",
+                "decode_steady_greedy",
+                "decode_steady_sampled",
+                "mixed_stagger",
+            )
+        ):
+            def _fmt_itl_entry(tag: str, m: ModeResult, show_gap: bool = False) -> str:
+                sub: list[str] = []
+                if m.steady_overlap_ms > 0.0 and m.itl_steady_p99_ms > 0.0:
+                    sub.append(f"st={m.itl_steady_p99_ms:.1f}")
+                if m.itl_prefill_overlap_p99_ms > 0.0:
+                    sub.append(f"pre={m.itl_prefill_overlap_p99_ms:.1f}")
+                if show_gap:
+                    sub.append(f"gap={m.max_gap_ms:.1f}")
+                if sub:
+                    return f"{tag}:{m.itl_p99_ms:.1f}({','.join(sub)})"
+                return f"{tag}:{m.itl_p99_ms:.1f}"
+
             def _fmt_itl(c: CellResult) -> str:
                 parts: list[str] = []
-                if "decode_greedy" in c.modes and c.modes["decode_greedy"].ok_requests > 0:
-                    parts.append(f"G:{c.modes['decode_greedy'].itl_p99_ms:.1f}")
-                if "decode_sampled" in c.modes and c.modes["decode_sampled"].ok_requests > 0:
-                    parts.append(f"S:{c.modes['decode_sampled'].itl_p99_ms:.1f}")
-                if "mixed_stagger" in c.modes and c.modes["mixed_stagger"].ok_requests > 0:
-                    parts.append(f"M:{c.modes['mixed_stagger'].itl_p99_ms:.1f}/gap {c.modes['mixed_stagger'].max_gap_ms:.1f}")
+                for tag, mname, show_gap in (
+                    ("G", "decode_greedy", False),
+                    ("S", "decode_sampled", False),
+                    ("SG", "decode_steady_greedy", False),
+                    ("SS", "decode_steady_sampled", False),
+                    ("M", "mixed_stagger", True),
+                ):
+                    if mname in c.modes and c.modes[mname].ok_requests > 0:
+                        parts.append(_fmt_itl_entry(tag, c.modes[mname], show_gap=show_gap))
                 return " | ".join(parts) if parts else "ERR"
 
             lines.append(
                 _render_2d_table(
-                    "Decode ITL p99 (ms) [G=greedy, S=sampled, M=mixed_stagger]",
+                    "Decode ITL p99 (ms) [G=greedy, S=sampled, SG=steady_greedy, SS=steady_sampled, M=mixed_stagger; st=steady_p99, pre=prefill_overlap_p99]",
                     contexts,
                     concurrencies,
                     cell_map,
@@ -1810,10 +2051,20 @@ def execute_mode(
     effective_prompt_ctx: int,
     watchdog: SafetyWatchdog,
     request_timeout_s: float,
+    hard_prompt_cap: int | None = None,
 ) -> ModeResult:
     """Execute one workload mode for a single (ctx, concurrency) cell."""
-    purpose = "decode" if mode in ("decode_greedy", "decode_sampled", "mixed_stagger") else "prefill"
-    num_blocks, _ = calibrator.blocks_for_target(effective_prompt_ctx, purpose)
+    if mode in ("decode_steady_greedy", "decode_steady_sampled"):
+        purpose = "decode_steady"
+    elif mode in ("decode_greedy", "decode_sampled", "mixed_stagger"):
+        purpose = "decode"
+    else:
+        purpose = "prefill"
+    num_blocks, _ = calibrator.blocks_for_target(
+        effective_prompt_ctx,
+        purpose,
+        hard_max_tokens=hard_prompt_cap,
+    )
 
     def _safe_health() -> dict[str, Any]:
         try:
@@ -1825,6 +2076,7 @@ def execute_mode(
     note = ""
     # Warmup priming request for warm_replay before taking measurement health snapshot.
     shared_warm_prompt: str | None = None
+    steady_prompts: list[str] | None = None
     if mode == "warm_replay":
         shared_salt = f"WARM-{run_id}-C{ctx}-B{concurrency}"
         shared_warm_prompt = calibrator.build_prompt(shared_salt, num_blocks, 0, "prefill")
@@ -1846,6 +2098,49 @@ def execute_mode(
             if prime.ttft_ms is not None
             else f"warm_prime_err={prime.error}"
         )
+    elif mode in ("decode_steady_greedy", "decode_steady_sampled"):
+        # Share one warmed long prefix + unique ~32-token suffix per slot, and pre-prime all C prompts
+        # (max_tokens>=4) so KV caches are hot and all C streams enter steady-state decode simultaneously.
+        tag_mode = "SG" if mode == "decode_steady_greedy" else "SS"
+        shared_salt = f"STEADY-{tag_mode}-{run_id}-T{ctx}-C{concurrency}"
+        steady_prompts = [
+            calibrator.build_prompt(
+                shared_salt,
+                num_blocks,
+                0,
+                "decode_steady",
+                slot_tag=f"SLOT-{slot_idx:03d}",
+            )
+            for slot_idx in range(concurrency)
+        ]
+        prime_mt = max(4, prefill_max_tokens)
+        prime_ttfts: list[float] = []
+        primed_ok = 0
+        for slot_idx, sprompt in enumerate(steady_prompts):
+            if watchdog.abort_event.is_set():
+                break
+            prime_payload: dict[str, Any] = {
+                "messages": [{"role": "user", "content": sprompt}],
+                "max_tokens": prime_mt,
+                "temperature": 0.0,
+            }
+            if model:
+                prime_payload["model"] = model
+            pm = client.stream_chat_completion(
+                prime_payload,
+                slot_idx=-(slot_idx + 1),
+                abort_event=watchdog.abort_event,
+                timeout_s=request_timeout_s,
+            )
+            if pm.error is None:
+                primed_ok += 1
+                if pm.ttft_ms is not None:
+                    prime_ttfts.append(pm.ttft_ms)
+        note = (
+            f"steady_primed={primed_ok}/{concurrency}"
+            + (f" prime0_ttft_ms={prime_ttfts[0]:.1f}" if prime_ttfts else "")
+            + (f" prime_rest_p50_ms={percentile(prime_ttfts[1:], 50.0):.1f}" if len(prime_ttfts) > 1 else "")
+        )
 
     health_before = _safe_health()
 
@@ -1858,6 +2153,18 @@ def execute_mode(
             mt = prefill_max_tokens
             temp = 0.0
             top_p = None
+        elif mode == "decode_steady_greedy":
+            assert steady_prompts is not None
+            prompt = steady_prompts[slot_idx]
+            mt = max_tokens
+            temp = 0.0
+            top_p = None
+        elif mode == "decode_steady_sampled":
+            assert steady_prompts is not None
+            prompt = steady_prompts[slot_idx]
+            mt = max_tokens
+            temp = sample_temp
+            top_p = sample_top_p
         else:
             salt = f"{mode.upper()[:6]}-{run_id}-T{ctx}-C{concurrency}-S{slot_idx}"
             prompt = calibrator.build_prompt(salt, num_blocks, slot_idx, purpose)
@@ -1999,13 +2306,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-tokens",
         type=int,
         default=128,
-        help="max_tokens for decode_greedy, decode_sampled, and mixed_stagger.",
+        help="max_tokens for decode_greedy, decode_sampled, decode_steady_greedy, decode_steady_sampled, and mixed_stagger.",
     )
     p.add_argument(
         "--prefill-max-tokens",
         type=int,
-        default=1,
-        help="max_tokens for cold_prefill and warm_replay.",
+        default=4,
+        help="max_tokens for cold_prefill and warm_replay (default 4 so thinking models emit visible/reasoning SSE chunks).",
     )
     p.add_argument(
         "--sample-temp",
@@ -2305,10 +2612,15 @@ def run_matrix(
                 except (OSError, http.client.HTTPException, TimeoutError):
                     cell_h_before = {}
 
-                # Leave headroom for generation when ctx == server max_ctx.
+                # Leave headroom for generation + chat template when ctx approaches server max_ctx.
+                hard_prompt_cap: int | None = None
                 eff_prompt_ctx = ctx
-                if eff_max_ctx is not None and eff_prompt_ctx + args.max_tokens + 16 > eff_max_ctx:
-                    eff_prompt_ctx = max(16, eff_max_ctx - args.max_tokens - 16)
+                if eff_max_ctx is not None:
+                    hard_prompt_cap = max(
+                        16,
+                        eff_max_ctx - max(args.max_tokens, args.prefill_max_tokens) - 64,
+                    )
+                    eff_prompt_ctx = min(ctx, hard_prompt_cap)
 
                 mode_results: dict[str, ModeResult] = {}
                 for mode in modes:
@@ -2332,6 +2644,7 @@ def run_matrix(
                         effective_prompt_ctx=eff_prompt_ctx,
                         watchdog=watchdog,
                         request_timeout_s=args.request_timeout,
+                        hard_prompt_cap=hard_prompt_cap,
                     )
                     mode_results[mode] = mres
                     if mres.status == "ABORTED_SAFETY" or watchdog.abort_event.is_set():

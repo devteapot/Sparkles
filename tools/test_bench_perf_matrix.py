@@ -57,6 +57,8 @@ class MockServerState:
         self.itl_schedule_s: list[float] | None = None
         self.trigger_lazy_on_sampled = False
         self.force_http_500 = False
+        self.enforce_max_ctx_400 = False
+        self.emit_empty_first_think_token = False
         self.requests_seen = 0
 
 
@@ -143,6 +145,18 @@ def _make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                 temp = float(body.get("temperature", 0.0))
                 stream = bool(body.get("stream", False))
 
+                if state.enforce_max_ctx_400 and (prompt_tokens + max_tokens > state.max_ctx):
+                    self._send_json(
+                        400,
+                        {
+                            "error": (
+                                f"Prompt exceeds max_ctx: prompt_tokens={prompt_tokens} "
+                                f"+ max_tokens={max_tokens} > max_ctx={state.max_ctx}"
+                            )
+                        },
+                    )
+                    return
+
                 prefix_key = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
                 with state.lock:
                     state.requests_seen += 1
@@ -216,6 +230,15 @@ def _make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                             time.sleep(itl_sched[idx - 1])
                         else:
                             time.sleep(itl_s)
+                    if state.emit_empty_first_think_token and idx == 0:
+                        # Simulate thinking-model control token ([THINK]) producing 0 visible SSE bytes.
+                        chunk = {
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                        }
+                        _emit(f"data: {json.dumps(chunk)}\n\n")
+                        continue
                     tok_txt = (" " if idx > 0 else "") + words[idx % len(words)]
                     chunk = {
                         "id": "chatcmpl-mock",
@@ -774,6 +797,322 @@ class TestBenchPerfMatrix(unittest.TestCase):
             self.assertTrue(out_md.is_file())
             self.assertTrue(any(f.category == "SAFETY_ABORT" for f in findings))
             self.assertIn("ABORTED_SAFETY", out_md.read_text(encoding="utf-8"))
+
+    def test_1m_hard_cap_clamping_and_boundary_http_400_prevention(self) -> None:
+        """Verify PromptCalibrator strictly clamps <= hard_max_tokens - 128 (even at 1M with +2% tol) and prevents HTTP 400."""
+        # 1) Direct 1M calibration test with intentionally underestimated tokens_per_block
+        # so the first probe overshoots hard_max_tokens and must step down cleanly.
+        hard_cap_1m = 1048576 - 128 - 64  # 1,048,384
+        cal = bpm.PromptCalibrator(client=None, model="mock-m5", use_tokenize=True)
+        cal._calibrated = True
+        cal._tokenize_supported = True
+        cal.tokens_per_block = 20.0  # Intentionally too low -> initial est_blocks overshoots!
+        cal.overhead_tokens = 40.0
+
+        # Fast synthetic /tokenize returning exact linear+non-linear token count (~28.5 tok/block + 48 overhead)
+        # without constructing 36k-line strings repeatedly.
+        probe_counts: list[int] = []
+
+        class _FakeClient:
+            pass
+
+        cal.client = _FakeClient()  # type: ignore[assignment]
+
+        def _fake_count(prompt: str) -> int:
+            # Count sensor lines (each starts with '[') as deterministic O(n) block counter.
+            n_lines = prompt.count("\n[")
+            cnt = int(round(n_lines * 28.5)) + 48
+            probe_counts.append(cnt)
+            return cnt
+
+        cal.count_prompt_tokens = _fake_count  # type: ignore[method-assign]
+
+        blocks, measured = cal.blocks_for_target(
+            target_tokens=hard_cap_1m,
+            purpose="decode",
+            hard_max_tokens=hard_cap_1m,
+        )
+        self.assertGreater(blocks, 0)
+        self.assertIsNotNone(measured)
+        assert measured is not None
+        # First probe intentionally overshot hard_cap_1m - 128; final calibrated count MUST be <= hard_cap_1m - 128.
+        self.assertGreater(probe_counts[0], hard_cap_1m - 128)
+        self.assertLessEqual(measured, hard_cap_1m - 128)
+        self.assertGreaterEqual(measured, int(hard_cap_1m * 0.97))
+
+        # Verify build_prompt with returned blocks also measures strictly <= hard_cap_1m - 128.
+        actual_prompt = cal.build_prompt("CHECK-1M", blocks, 2, "decode")
+        self.assertLessEqual(_fake_count(actual_prompt), hard_cap_1m - 128)
+
+        # 2) Live mock server boundary test: server enforces HTTP 400 when prompt_tokens + max_tokens > max_ctx.
+        state = MockServerState()
+        state.max_ctx = 4096
+        state.enforce_max_ctx_400 = True
+        state.cold_ttft_s = 0.002
+        state.warm_ttft_s = 0.001
+        state.greedy_itl_s = 0.001
+
+        with MockServerContext(state) as srv:
+            parser = bpm.build_arg_parser()
+            args = parser.parse_args(
+                [
+                    "--arch",
+                    "m5",
+                    "--base-url",
+                    srv.base_url,
+                    "--contexts",
+                    "4096",
+                    "--concurrencies",
+                    "1",
+                    "--modes",
+                    "cold_prefill,decode_greedy,decode_steady_greedy",
+                    "--max-tokens",
+                    "64",
+                    "--cooldown-ms",
+                    "0",
+                    "--base-uma-gib",
+                    "28.0",
+                    "--no-gpu-telemetry",
+                    "--quiet",
+                ]
+            )
+            report, cells, findings = bpm.run_matrix(args, uma_reader=lambda: 28.0)
+            self.assertEqual(report["summary"]["errors"], 0)
+            self.assertEqual(len(cells), 1)
+            self.assertEqual(cells[0].status, "OK")
+            expected_hard_cap = 4096 - max(64, 4) - 64
+            for mname in ("cold_prefill", "decode_greedy", "decode_steady_greedy"):
+                mres = cells[0].modes[mname]
+                self.assertEqual(mres.failed_requests, 0, f"{mname} hit HTTP 400 boundary!")
+                self.assertEqual(mres.ok_requests, 1)
+                self.assertLessEqual(mres.requests[0].prompt_tokens, expected_hard_cap - 128)
+            self.assertFalse(any(f.category == "HTTP_OR_TIMEOUT_ERROR" for f in findings))
+
+    def test_prefill_max_tokens_default_four_and_thinking_model_resilience(self) -> None:
+        """Verify --prefill-max-tokens defaults to 4 and avoids false DEGENERATE_COMPLETION on thinking models."""
+        parser = bpm.build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.prefill_max_tokens, 4)
+
+        state = MockServerState()
+        state.emit_empty_first_think_token = True
+        state.cold_ttft_s = 0.004
+        state.warm_ttft_s = 0.002
+        state.greedy_itl_s = 0.001
+
+        with MockServerContext(state) as srv:
+            args = parser.parse_args(
+                [
+                    "--arch",
+                    "m5",
+                    "--base-url",
+                    srv.base_url,
+                    "--contexts",
+                    "256",
+                    "--concurrencies",
+                    "2",
+                    "--modes",
+                    "cold_prefill,warm_replay",
+                    "--cooldown-ms",
+                    "0",
+                    "--base-uma-gib",
+                    "28.0",
+                    "--no-gpu-telemetry",
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(args.prefill_max_tokens, 4)
+            _, cells, findings = bpm.run_matrix(args, uma_reader=lambda: 28.0)
+            self.assertEqual(cells[0].status, "OK")
+            for mname in ("cold_prefill", "warm_replay"):
+                mres = cells[0].modes[mname]
+                self.assertEqual(mres.ok_requests, 2)
+                self.assertEqual(mres.degenerate_requests, 0)
+                self.assertGreater(mres.ttft_p50_ms, 0.0)
+            self.assertFalse(any(f.category == "DEGENERATE_COMPLETION" for f in findings))
+
+    def test_steady_state_decode_and_itl_split_on_staggered_prefill_streams(self) -> None:
+        """Verify decode_steady_agg_tok_s and itl_steady_p99_ms vs itl_prefill_overlap_p99_ms on synthetic staggered streams."""
+        def _mk_stream(slot_idx: int, t_start: float, ts: list[float]) -> bpm.RequestMetric:
+            itls = [(ts[i] - ts[i - 1]) * 1000.0 for i in range(1, len(ts))]
+            decode_s = ts[-1] - ts[0]
+            return bpm.RequestMetric(
+                slot_idx=slot_idx,
+                launch_delay_ms=0.0,
+                http_status=200,
+                error=None,
+                finish_reason="length",
+                prompt_tokens=65536,
+                cached_tokens=0,
+                completion_tokens=len(ts),
+                reasoning_tokens=0,
+                output_chars=len(ts) * 6,
+                degenerate=False,
+                ttft_ms=(ts[0] - t_start) * 1000.0,
+                total_ms=(ts[-1] - t_start) * 1000.0,
+                decode_ms=decode_s * 1000.0,
+                stream_prefill_tok_s=65536.0 / (ts[0] - t_start),
+                stream_decode_tok_s=(len(ts) - 1) / decode_s,
+                itl_p50_ms=bpm.percentile(itls, 50.0),
+                itl_p95_ms=bpm.percentile(itls, 95.0),
+                itl_p99_ms=bpm.percentile(itls, 99.0),
+                max_gap_ms=max(itls),
+                itl_count=len(itls),
+                t_start=t_start,
+                t_first_token=ts[0],
+                t_last_token=ts[-1],
+                t_end=ts[-1],
+                itls_ms=itls,
+                token_timestamps=ts,
+            )
+
+        # Stream 0 finishes prefill at t=1.00s, emits 2 fast tokens (10ms), then stalls 480ms while
+        # Stream 1 runs cold prefill until t=1.50s, then BOTH decode smoothly at 10ms/tok (100 tok/s each = 200 agg)
+        # during the simultaneous overlap window [1.50s, 2.00s] (500ms). Stream 1 drains until 2.50s.
+        ts0 = [1.00, 1.01, 1.02] + [1.50 + 0.01 * i for i in range(51)]  # ends at 2.00s
+        ts1 = [1.50 + 0.01 * i for i in range(101)]  # ends at 2.50s
+
+        r0 = _mk_stream(0, 0.0, ts0)
+        r1 = _mk_stream(1, 0.0, ts1)
+
+        m_c2 = bpm.aggregate_mode_metrics(
+            mode="decode_greedy",
+            requests=[r0, r1],
+            wall_ms=2500.0,
+            health_diff=bpm.HealthDiff(),
+        )
+        # Overlap window is [1.50s, 2.00s] -> 500 ms; 50 tokens from stream 0 + 50 from stream 1 = 100 tokens -> 200 tok/s!
+        self.assertAlmostEqual(m_c2.steady_overlap_ms, 500.0, places=2)
+        self.assertAlmostEqual(m_c2.decode_steady_agg_tok_s, 200.0, places=1)
+        # Arrival-to-drain decode_agg_tok_s is heavily diluted (~102 tok/s) by Stream 1's cold prefill & drain.
+        self.assertLess(m_c2.decode_agg_tok_s, 110.0)
+        # Steady ITL p99 is clean ~10 ms; prefill-overlap ITL p99 captures the 480 ms stall!
+        self.assertAlmostEqual(m_c2.itl_steady_p99_ms, 10.0, places=1)
+        self.assertGreater(m_c2.itl_prefill_overlap_p99_ms, 450.0)
+
+        # Build C1 baseline (100 tok/s steady) + C2 staggered cell and verify gap detector behavior:
+        # 1) NO false NEGATIVE_SCALING (uses decode_steady_agg_tok_s=200 vs C1=100 -> 2.0x!).
+        # 2) PREFILL_INTERFERENCE_ITL_SPIKE IS flagged separately, while ITL_P99_SPIKE is NOT falsely flagged!
+        ts_c1 = [0.50 + 0.01 * i for i in range(51)]  # 500 ms overlap, 100 tok/s steady
+        m_c1 = bpm.aggregate_mode_metrics(
+            mode="decode_greedy",
+            requests=[_mk_stream(0, 0.0, ts_c1)],
+            wall_ms=1000.0,
+            health_diff=bpm.HealthDiff(),
+        )
+        self.assertAlmostEqual(m_c1.decode_steady_agg_tok_s, 100.0, places=1)
+        self.assertEqual(m_c1.itl_prefill_overlap_p99_ms, 0.0)
+
+        pf1 = bpm.estimate_cell_preflight(65536, 1, 28.0, 16000.0, 1.15, 102.0, 1048576, 32, 16, 16384, 128)
+        pf2 = bpm.estimate_cell_preflight(65536, 2, 28.0, 16000.0, 1.15, 102.0, 1048576, 32, 16, 16384, 128)
+        c1 = bpm.CellResult(ctx=65536, ctx_label="64K", concurrency=1, status="OK", skip_reason="", preflight=pf1, modes={"decode_greedy": m_c1})
+        c2 = bpm.CellResult(ctx=65536, ctx_label="64K", concurrency=2, status="OK", skip_reason="", preflight=pf2, modes={"decode_greedy": m_c2})
+
+        findings = bpm.detect_gaps_and_cliffs([c1, c2])
+        cats = {f.category for f in findings}
+        self.assertIn("PREFILL_INTERFERENCE_ITL_SPIKE", cats)
+        self.assertNotIn("ITL_P99_SPIKE", cats)
+        self.assertNotIn("NEGATIVE_SCALING", cats)
+        self.assertNotIn("SCALING_EFFICIENCY_DROP", cats)
+
+        # Verify NEGATIVE_SCALING and CONTEXT_CLIFF_DECODE DO fire when decode_steady_agg_tok_s actually drops.
+        ts_slow_c2 = [1.00 + 0.03 * i for i in range(30)]  # ~33 tok/s per stream -> ~66 tok/s agg (< 100 C1)
+        m_slow = bpm.aggregate_mode_metrics(
+            mode="decode_greedy",
+            requests=[_mk_stream(0, 0.0, ts_slow_c2), _mk_stream(1, 0.0, ts_slow_c2)],
+            wall_ms=1900.0,
+            health_diff=bpm.HealthDiff(),
+        )
+        self.assertGreater(m_slow.steady_overlap_ms, 200.0)
+        self.assertLess(m_slow.decode_steady_agg_tok_s, 75.0)
+        c2_slow = bpm.CellResult(ctx=65536, ctx_label="64K", concurrency=2, status="OK", skip_reason="", preflight=pf2, modes={"decode_greedy": m_slow})
+        pf_short = bpm.estimate_cell_preflight(256, 2, 28.0, 16000.0, 1.15, 102.0, 1048576, 32, 16, 16384, 128)
+        c2_short = bpm.CellResult(ctx=256, ctx_label="short(256)", concurrency=2, status="OK", skip_reason="", preflight=pf_short, modes={"decode_greedy": m_c2})
+        reg_findings = bpm.detect_gaps_and_cliffs([c1, c2_short, c2_slow])
+        reg_cats = {(f.category, f.metric) for f in reg_findings}
+        self.assertIn(("NEGATIVE_SCALING", "decode_steady_agg_tok_s"), reg_cats)
+        self.assertIn(("CONTEXT_CLIFF_DECODE", "decode_steady_agg_tok_s"), reg_cats)
+
+    def test_decode_steady_greedy_and_sampled_modes_on_mock_server(self) -> None:
+        """Verify decode_steady_greedy and decode_steady_sampled pre-prime KV and overlap cleanly on CPU mock server."""
+        state = MockServerState()
+        state.cold_ttft_s = 0.055  # Slow cold prefill
+        state.warm_ttft_s = 0.002  # Fast warm replay after pre-priming
+        state.greedy_itl_s = 0.004
+        state.sampled_itl_s = 0.004
+
+        with MockServerContext(state) as srv, tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "steady.json"
+            out_md = Path(td) / "steady.md"
+            parser = bpm.build_arg_parser()
+            args = parser.parse_args(
+                [
+                    "--arch",
+                    "m5",
+                    "--base-url",
+                    srv.base_url,
+                    "--contexts",
+                    "256,2048",
+                    "--concurrencies",
+                    "1,2,4",
+                    "--modes",
+                    "decode_steady_greedy,decode_steady_sampled",
+                    "--max-tokens",
+                    "14",
+                    "--cooldown-ms",
+                    "0",
+                    "--base-uma-gib",
+                    "28.0",
+                    "--no-gpu-telemetry",
+                    "--quiet",
+                    "--out-json",
+                    str(out_json),
+                    "--out-md",
+                    str(out_md),
+                ]
+            )
+            report, cells, _ = bpm.run_matrix(args, uma_reader=lambda: 28.0)
+            self.assertFalse(report["aborted"])
+            self.assertEqual(report["summary"]["completed"], 6)
+            self.assertEqual(report["summary"]["errors"], 0)
+
+            for cell in cells:
+                self.assertEqual(cell.status, "OK")
+                for mname in ("decode_steady_greedy", "decode_steady_sampled"):
+                    mres = cell.modes[mname]
+                    self.assertEqual(mres.ok_requests, cell.concurrency)
+                    self.assertEqual(mres.failed_requests, 0)
+                    self.assertEqual(mres.degenerate_requests, 0)
+                    # Pre-priming must have warmed all C slots so replay hits prefix cache with fast TTFT.
+                    self.assertGreaterEqual(mres.cache_hit_ratio, 0.99)
+                    self.assertLess(mres.ttft_p99_ms, 45.0)
+                    self.assertGreater(mres.steady_overlap_ms, 0.0)
+                    self.assertGreater(mres.decode_steady_agg_tok_s, 0.0)
+                    self.assertGreater(mres.itl_steady_p99_ms, 0.0)
+                    self.assertIn("steady_primed=", mres.note)
+
+            # Verify steady-state throughput scales positively from C1 -> C4 at 2048 ctx.
+            by_key = {(c.ctx, c.concurrency): c for c in cells}
+            c1_sg = by_key[(2048, 1)].modes["decode_steady_greedy"].decode_steady_agg_tok_s
+            c4_sg = by_key[(2048, 4)].modes["decode_steady_greedy"].decode_steady_agg_tok_s
+            self.assertGreater(c4_sg, c1_sg * 2.0)
+
+            # Verify JSON & Markdown include steady metrics and tables.
+            parsed = json.loads(out_json.read_text(encoding="utf-8"))
+            sample_mode = parsed["cells"][-1]["modes"]["decode_steady_greedy"]
+            for key in (
+                "decode_steady_agg_tok_s",
+                "steady_overlap_ms",
+                "itl_steady_p99_ms",
+                "itl_prefill_overlap_p99_ms",
+            ):
+                self.assertIn(key, sample_mode)
+
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("Decode Steady Greedy Aggregate", md)
+            self.assertIn("Decode Steady Sampled Aggregate", md)
+            self.assertIn("steady ", md)
+            self.assertIn("st=", md)
 
 
 if __name__ == "__main__":
