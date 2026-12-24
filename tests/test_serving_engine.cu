@@ -8621,14 +8621,14 @@ private:
 static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
     printf("[Test 35] Stage 3A Concurrent Prefill Quantum, Min-Heap KV Pool, Lazy Snapshots, UMA Eviction & Short(256)...\n");
 
-    /* 35A: compute_prefill_budget() respects solo=8192, default concurrent=1024, explicit mixed=512, and env override */
+    /* 35A: compute_prefill_budget() respects solo=8192, default concurrent=4096, explicit mixed=512, and env=1024 override */
     {
         /* Solo mode (active_decodes == 0): full 8192u chunk, zero cold regression */
         MockStage3ABackend be(2048u, 16u, 8192u);
         SchedulerConfig scfg{};
+        assert(scfg.concurrent_prefill_quantum == 4096u);
         scfg.solo_prefill_quantum       = 8192u;
         scfg.mixed_prefill_quantum      = 256u;
-        scfg.concurrent_prefill_quantum = 1024u;
         scfg.max_prefix_checkpoints     = 0u; /* disable checkpoint splitting to observe raw quantum */
         scfg.uma_evict_min_free_gib     = 0.0;
         SparklesScheduler sched(&be, scfg);
@@ -8642,7 +8642,7 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(collect_tokens(hs).size() == 1u);
         assert(be.prefill_chunks.size() == 1u && be.prefill_chunks[0] == 8192u);
 
-        /* Active decode + 4096-token backlog: bounded by concurrent_prefill_quantum = 1024u (NOT 4096u!) */
+        /* Active decode + 6144-token backlog: bounded by default concurrent_prefill_quantum = 4096u (NOT 8192u!) */
         be.prefill_chunks.clear();
         be.ragged_totals.clear();
         RequestSpec r_dec{};
@@ -8653,7 +8653,7 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         sched.step_once(); /* r_dec enters DECODING */
 
         RequestSpec r_conc{};
-        r_conc.prompt_tokens.assign(4096u, 77);
+        r_conc.prompt_tokens.assign(6144u, 77);
         r_conc.max_tokens = 2u;
         r_conc.ignore_eos = true;
         auto hc = sched.submit(r_conc);
@@ -8661,11 +8661,11 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(collect_tokens(hd).size() == 16u);
         assert(collect_tokens(hc).size() == 2u);
         assert(!be.ragged_totals.empty());
-        /* Every mixed wave total must be <= 1024 (1 decode + <= 1023 prefill -> aligned to 992 + 1 = 993 <= 1024)! */
+        /* Every mixed wave total must be <= 4096 (1 decode + <= 4095 prefill -> aligned <= 4096)! */
         for (uint32_t rt : be.ragged_totals) {
-            assert(rt <= 1024u);
+            assert(rt <= 4096u);
         }
-        assert(be.ragged_totals[0] >= 960u && be.ragged_totals[0] <= 1024u);
+        assert(be.ragged_totals[0] >= 4000u && be.ragged_totals[0] <= 4096u);
     }
     {
         /* Explicit CLI --mixed-prefill-quantum 512 (sets both mixed and concurrent to 512) */
@@ -8692,13 +8692,12 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(be.ragged_totals[0] >= 480u && be.ragged_totals[0] <= 512u);
     }
     {
-        /* SPARKLES_CONCURRENT_PREFILL_QUANTUM env var override (1536u) */
-        setenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM", "1536", 1);
+        /* SPARKLES_CONCURRENT_PREFILL_QUANTUM env var override (1024u) */
+        setenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM", "1024", 1);
         MockStage3ABackend be(2048u, 16u, 8192u);
         SchedulerConfig scfg{};
         scfg.solo_prefill_quantum       = 8192u;
         scfg.mixed_prefill_quantum      = 256u;
-        scfg.concurrent_prefill_quantum = 1024u;
         scfg.max_prefix_checkpoints     = 0u;
         scfg.uma_evict_min_free_gib     = 0.0;
         SparklesScheduler sched(&be, scfg);
@@ -8714,7 +8713,8 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(collect_tokens(hd).size() == 16u);
         assert(collect_tokens(hc).size() == 2u);
         assert(!be.ragged_totals.empty());
-        assert(be.ragged_totals[0] > 1024u && be.ragged_totals[0] <= 1536u);
+        for (uint32_t rt : be.ragged_totals) assert(rt <= 1024u);
+        assert(be.ragged_totals[0] >= 960u && be.ragged_totals[0] <= 1024u);
     }
 
     /* 35B: Min-Heap KvPagePool compaction, high_water() drop, and idle VMM trim */

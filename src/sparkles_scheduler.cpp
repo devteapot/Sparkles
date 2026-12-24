@@ -2861,11 +2861,12 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Adaptive Two-Tier Prefill Quantum (Solo TC Chunk vs Concurrent ITL-Bounded Chunk):
+    /* Adaptive Two-Tier Prefill Quantum (Solo TC Chunk vs Concurrent Prefill Chunk):
      * - solo (active_decodes == 0): full-throughput TC prefill chunk (solo_prefill_quantum, e.g. 8192)
-     * - mixed with substantial backlog (>= 1024 rem): bounded concurrent_prefill_quantum (default 1024,
-     *   overridable via SPARKLES_CONCURRENT_PREFILL_QUANTUM or explicit --mixed-prefill-quantum) so
-     *   active decoders avoid 380-675 ms ITL p99 stalls while staying well above the old <8K->256 cliff!
+     * - mixed with substantial backlog (>= 1024 rem): bounded concurrent_prefill_quantum (default 4096,
+     *   overridable via --concurrent-prefill-quantum, SPARKLES_CONCURRENT_PREFILL_QUANTUM, or explicit
+     *   --mixed-prefill-quantum) so throughput-oriented concurrent workloads avoid wall-time regression
+     *   while latency-sensitive deployments can tune down (e.g. 1024) to bound active-decoder ITL p99.
      * - mixed with tiny suffix (< 1024 rem): low-latency mixed_prefill_quantum (default 256)
      *   piggybacked directly with active decoders. */
     uint32_t compute_prefill_budget(uint32_t active_decodes, uint64_t total_prefill_rem) const {

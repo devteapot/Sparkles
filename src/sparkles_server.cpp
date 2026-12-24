@@ -4284,7 +4284,7 @@ static void print_usage(const char* prog) {
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 32)\n"
         "  --max-ctx <N>                Max context length per request (default: 1048576)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256; alias --mixed-prefill-quantum)\n"
-        "  --concurrent-prefill-quantum <N> Prefill chunk cap when decodes active & backlog >= 1024 (default: 1024)\n"
+        "  --concurrent-prefill-quantum <N> Prefill chunk cap when decodes active & backlog >= 1024 (default: 4096)\n"
         "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, backend default))\n"
         "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
@@ -4339,7 +4339,7 @@ int main(int argc, char** argv) {
 
     SchedulerConfig scfg{};
     scfg.mixed_prefill_quantum      = 256u;
-    scfg.concurrent_prefill_quantum = 1024u;
+    scfg.concurrent_prefill_quantum = 4096u;
     scfg.solo_prefill_quantum       = 4096u;
     scfg.periodic_checkpoint_stride = 8192u;
     scfg.max_prefix_checkpoints     = 16u;

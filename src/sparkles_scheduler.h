@@ -41,7 +41,7 @@ class VocabTrieIndex;
 
 struct SchedulerConfig {
     uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 && backlog < 1024 */
-    uint32_t concurrent_prefill_quantum  = 1024u; /* Prefill slice when active_decodes > 0 && backlog >= 1024 */
+    uint32_t concurrent_prefill_quantum  = 4096u; /* Prefill slice when active_decodes > 0 && backlog >= 1024 */
     uint32_t solo_prefill_quantum        = 4096u; /* Prefill slice when active_decodes == 0 */
     uint32_t max_prefix_checkpoints      = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
     uint32_t periodic_checkpoint_stride  = 8192u; /* Save periodic checkpoints on very long prompts */
