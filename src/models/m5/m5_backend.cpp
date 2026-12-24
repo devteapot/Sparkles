@@ -21,6 +21,19 @@
 namespace sparkles {
 namespace {
 
+static uint32_t m5_default_solo_prefill_chunk() {
+    uint32_t val = 8192u;
+    const char* env = std::getenv("SPARKLES_M5_DEFAULT_PREFILL_CHUNK");
+    if (env && *env) {
+        char* endp = nullptr;
+        const unsigned long parsed = std::strtoul(env, &endp, 10);
+        if (endp && endp != env && parsed >= 64ul && parsed <= 65536ul) {
+            val = static_cast<uint32_t>(parsed);
+        }
+    }
+    return val;
+}
+
 bool parse_m5_backend_args(const std::vector<std::string>& args,
                            M5RuntimeOptions& opts,
                            std::string& err) {
@@ -103,7 +116,8 @@ public:
         caps_.max_batch            = m5_engine_max_batch(eng_);
         caps_.max_ctx              = m5_engine_max_ctx(eng_);
         caps_.vocab_size           = cfg ? cfg->vocab_size : M5_VOCAB_SIZE;
-        caps_.prefill_chunk_cap    = m5_engine_prefill_chunk_cap(eng_);
+        caps_.prefill_chunk_cap          = m5_engine_prefill_chunk_cap(eng_);
+        caps_.default_solo_prefill_chunk = m5_default_solo_prefill_chunk();
         caps_.paged_kv             = m5_engine_is_paged_kv(eng_);
         caps_.kv_page_tokens       = M5_KV_PAGE_TOKENS;
         caps_.kv_pool_pages        = m5_engine_kv_pool_pages(eng_);
@@ -372,6 +386,7 @@ class M5BackendFactory final : public BackendFactory {
 public:
     const char* arch_name() const override { return "m5"; }
     const char* default_model_name() const override { return "Mistral-5"; }
+    uint32_t default_solo_prefill_chunk() const override { return m5_default_solo_prefill_chunk(); }
 
     bool can_load_model(const std::string& model_path) const override {
         return m5_is_model_dir(model_path);

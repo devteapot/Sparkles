@@ -2543,19 +2543,32 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY decode graph capture: B=%u sparse=%d lm_mode=%d\n",
+                     B, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
 
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T);
+
+void m5_ensure_vocab_num_table(M5Engine* eng) {
+    if (!eng || eng->vocab_num_loaded) return;
+    eng->vocab_num_loaded = true;
+    if (eng->model_dir.empty()) return;
+    const std::string tekken_path = eng->model_dir + "/tekken.json";
+    eng->vocab_num_table.load_from_tekken_json(tekken_path);
+}
+
 /* Enqueue one complete dynamic-slot MTP verify pass for B in {1..8} slots x K in {2..4} tokens
- * (T = B * K <= 32 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
+ * (T = B * K <= 64 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
  * from eng->decode_graphs.d_verify_meta:
- *   [0..31]  = d_v_slots (per token)
- *   [32..63] = d_v_pos   (per token)
- *   [64..95] = d_v_seq   (per token)
- *   [96..103] = d_v_uniq (1 per batch slot for batched GDP recurrence)
+ *   [0..63]   = d_v_slots (per token)
+ *   [64..127] = d_v_pos   (per token)
+ *   [128..191]= d_v_seq   (per token)
+ *   [192..199]= d_v_uniq  (1 per batch slot for batched GDP recurrence)
  * Overlaps Routed MoE on moe_st concurrently with GDP/Attention mixer on st across all Shortcut MoE
- * layers and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
+ * layers (for T < 64; T == 64 executes sequentially on st to avoid M5PrefillState scratch races)
+ * and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
 void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa,
                                const M5MtpGdpCkptDesc& ckpt, cudaStream_t st,
                                cudaStream_t moe_st = nullptr,
@@ -2567,7 +2580,7 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
     const uint32_t R = c.wide_streams;
     const uint32_t T = B * K;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
-    const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool allow_fork = (T < 64u) && (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
     const bool steer_ready = eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
     const uint32_t* d_v_slots = eng->decode_graphs.d_verify_meta + 0u;
     const uint32_t* d_v_pos   = eng->decode_graphs.d_verify_meta + M5DecodeGraphCache::MAX_VERIFY_T;
@@ -2787,6 +2800,13 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
         return false;
     }
 
+    /* Wave 23C: T == 64 verify graphs invoke SM121 prefill TC/TMA kernels; ensure prefill
+     * scratch & immutable W_sf_T are pre-allocated BEFORE cudaStreamBeginCapture! */
+    if ((B * K) >= 64u && !ensure_prefill_capture_prealloc_for_t(eng, B * K)) {
+        slot.failed = true;
+        return false;
+    }
+
     cudaStream_t cap_st = eng->decode_graphs.capture_stream;
     if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         cudaGetLastError();
@@ -2829,6 +2849,8 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY verify graph capture: B=%u K=%u sparse=%d lm_mode=%d\n",
+                     B, K, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
@@ -3164,6 +3186,473 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
     }
 }
 
+/* Wave 22A: Pre-Warmed Prefill Chunk CUDA Graphs (inter-GDP / inter-Attn segment graphs).
+ * Captures all start_pos/sess-invariant dense, quant, wide-residual, MoE router/TC, and
+ * indexer-proj kernels into pre-warmed segment graphs while keeping fast k_gdp_wy_ring_f16
+ * and dynamic-start_pos kv_write/sdsa/nope_mqa eager between segments. 0-ULP bit-exact! */
+void enqueue_prefill_segment(M5Engine* eng, uint32_t seg_idx, uint32_t T, uint32_t variant, cudaStream_t st) {
+    const M5ModelConfig& c = eng->cfg;
+    const M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    const uint32_t H = c.hidden_size;
+    const uint32_t R = c.wide_streams;
+    const uint32_t q_dim = c.num_attention_heads * c.head_dim;
+    const size_t row_bf16_b = (size_t)T * H * sizeof(__nv_bfloat16);
+    const size_t stream_tok_bytes = (size_t)R * H * (c.residual_in_fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    const uint32_t dense_1t_mask = m5_prefill_1term_dense_mask();
+
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+    const bool is_first = (seg_idx == 0u);
+    const bool is_last  = (seg_idx == n_breaks);
+    const bool tail_last_only = is_last && (variant == 1u);
+    const bool do_tail_skip = tail_last_only && m5_l43_tail_skip_enabled() &&
+                              (T > 1u) && (c.num_hidden_layers >= 1u) &&
+                              (eng->layers[c.num_hidden_layers - 1u].type == M5_LAYER_MLP);
+
+    bool routed_in_ready    = false;
+    bool x_norm_ready       = false;
+    bool final_h_ready      = false;
+    bool tail_compacted_l43 = false;
+    M5PrefillNvfp41TermScope nvfp4_1t_scope(false);
+
+    uint32_t l_start = 0u;
+    if (is_first) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, R, H, c.residual_in_fp32, st);
+    } else {
+        const M5Engine::M5PrefillBreak& pbr = pg.breaks[seg_idx - 1u];
+        const uint32_t prev_l = pbr.layer_idx;
+        const M5LayerWeights& plw = eng->layers[prev_l];
+        const bool prev_is_moe = (plw.type == M5_LAYER_SHORTCUT_MOE_ATTN || plw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+        const bool prev_interior_1t = m5_prefill_is_interior_1term_layer(prev_l, c.num_hidden_layers);
+        nvfp4_1t_scope.set(false);
+        nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(prev_l, c.num_hidden_layers));
+
+        if (do_tail_skip && (plw.type == M5_LAYER_GDP) && (prev_l + 2u == c.num_hidden_layers)) {
+            const uint32_t last_t = T - 1u;
+            void* d_streams_last = reinterpret_cast<uint8_t*>(eng->d_streams) + (size_t)last_t * stream_tok_bytes;
+            const __nv_bfloat16* d_tmp_last = eng->d_mixer_tmp + (size_t)last_t * c.gdp_value_dim();
+            launch_linear_bf16(d_tmp_last, plw.gdp_out_proj, eng->d_mixer_out, 1u, false, st);
+
+            const M5LayerWeights& nlw = eng->layers[prev_l + 1u];
+            launch_wide_write_and_read_rmsnorm(
+                d_streams_last, eng->d_mixer_out,
+                plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                nlw.read_logit, nlw.input_ln_w, eng->d_x_norm,
+                nullptr, nullptr, nullptr,
+                1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            x_norm_ready       = true;
+            tail_compacted_l43 = true;
+        } else {
+            if (pbr.is_attn) {
+                launch_linear_bf16(eng->d_mixer_tmp, plw.o_proj, eng->d_mixer_out, T, false, st);
+            } else {
+                nvfp4_1t_scope.set(prev_interior_1t && ((dense_1t_mask & 4u) != 0u));
+                launch_linear_bf16(eng->d_mixer_tmp, plw.gdp_out_proj, eng->d_mixer_out, T, false, st);
+                nvfp4_1t_scope.set(false);
+            }
+
+            if (prev_is_moe) {
+                bool shared_in_ready = false;
+                if (m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                    launch_wide_write_and_read_rmsnorm(
+                        eng->d_streams, eng->d_mixer_out,
+                        plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                        plw.moe_read_logit, plw.pre_moe_ln_w, eng->d_moe_shared_in,
+                        nullptr, nullptr, nullptr,
+                        T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                    shared_in_ready = true;
+                } else {
+                    launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                      plw.write_logit, plw.retention_logit, c.wide_max_forget,
+                                      T, R, H, c.residual_in_fp32, st);
+                }
+                const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, prev_l, /*allow_fuse=*/true);
+                bool done_a = false, done_b = false;
+                run_shortcut_moe(eng, plw, T, st, false, shared_in_ready, &post_plan, &done_a, &done_b, prev_interior_1t);
+                nvfp4_1t_scope.set(false);
+                apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            } else {
+                const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, prev_l, /*allow_fuse=*/true);
+                bool done_a = false, done_b = false;
+                run_wide_write_with_plan(eng, eng->d_mixer_out, plw.write_logit, plw.retention_logit,
+                                         T, post_plan, done_a, done_b, st);
+                apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            }
+        }
+        l_start = prev_l + 1u;
+    }
+
+    const uint32_t l_end = is_last ? c.num_hidden_layers : pg.breaks[seg_idx].layer_idx;
+    for (uint32_t l = l_start; l < l_end; ++l) {
+        const M5LayerWeights& lw = eng->layers[l];
+        const bool interior_1t = m5_prefill_is_interior_1term_layer(l, c.num_hidden_layers);
+        nvfp4_1t_scope.set(false);
+        nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(l, c.num_hidden_layers));
+
+        if (do_tail_skip && (l + 1u == c.num_hidden_layers) && (lw.type == M5_LAYER_MLP)) {
+            const uint32_t last_t = T - 1u;
+            void* d_streams_last = reinterpret_cast<uint8_t*>(eng->d_streams) + (size_t)last_t * stream_tok_bytes;
+            __nv_bfloat16* d_final_last = eng->d_final_hidden + (size_t)last_t * H;
+            const __nv_bfloat16* l43_in = eng->d_x_norm;
+            if (!x_norm_ready) {
+                launch_wide_read_rmsnorm(d_streams_last, lw.read_logit, lw.input_ln_w,
+                                         eng->d_x_norm, 1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            } else if (!tail_compacted_l43) {
+                l43_in = eng->d_x_norm + (size_t)last_t * H;
+            }
+            x_norm_ready = false;
+
+            launch_linear_bf16_relu2(l43_in, lw.mlp_up_proj, eng->d_moe_mid,
+                                     1u, c.activation_clamp_value, st);
+            launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, 1u, false, st);
+            launch_wide_write_and_read_rmsnorm(
+                d_streams_last, eng->d_mixer_out,
+                lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                eng->residual_readout_logit, eng->final_norm_w, d_final_last,
+                nullptr, nullptr, nullptr,
+                1u, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            final_h_ready = true;
+            continue;
+        }
+
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
+
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 2u) != 0u));
+        launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                 T, c.activation_clamp_value, st);
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 1u) != 0u));
+        launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
+        nvfp4_1t_scope.set(false);
+
+        const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/true);
+        bool done_a = false, done_b = false;
+        run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                 T, post_plan, done_a, done_b, st);
+        apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+    }
+
+    if (is_last) {
+        if (!final_h_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                     eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        return;
+    }
+
+    const M5Engine::M5PrefillBreak& nbr = pg.breaks[seg_idx];
+    const uint32_t bl = nbr.layer_idx;
+    const M5LayerWeights& lw = eng->layers[bl];
+    const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+    const bool interior_1t = m5_prefill_is_interior_1term_layer(bl, c.num_hidden_layers);
+    nvfp4_1t_scope.set(false);
+    nvfp4_1t_scope.set_moe(m5_prefill_is_interior_moe_1term_layer(bl, c.num_hidden_layers));
+
+    if (is_moe && !routed_in_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                 eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
+    if (!x_norm_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                 eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
+
+    if (!nbr.is_attn) {
+        nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 8u) != 0u));
+        launch_linear_bf16(eng->d_x_norm, lw.gdp_in_proj, eng->d_mixer_proj, T, false, st);
+        nvfp4_1t_scope.set(false);
+    } else {
+        if (lw.fused_qkv) {
+            launch_linear_bf16(eng->d_x_norm, lw.qkv_proj, eng->d_mixer_proj, T, false, st);
+            launch_split_qkv(eng->d_mixer_proj, eng->d_q_buf, eng->d_k_buf, eng->d_v_buf,
+                             T, q_dim, c.head_dim, st);
+        } else {
+            launch_linear_bf16(eng->d_x_norm, lw.q_proj, eng->d_q_buf, T, false, st);
+            launch_linear_bf16(eng->d_x_norm, lw.k_proj, eng->d_k_buf, T, false, st);
+            launch_linear_bf16(eng->d_x_norm, lw.v_proj, eng->d_v_buf, T, false, st);
+        }
+        if (c.index_topk > 0u && lw.has_indexer) {
+            if (variant == 0u) {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/true, 0u, 0u);
+            } else if (variant == 2u && T > c.index_topk) {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/false,
+                                      c.index_topk, T - c.index_topk);
+            } else {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st, /*k_only=*/false, 0u, T);
+            }
+        }
+    }
+}
+
+void register_engine_immutable_wsf(M5Engine* eng, cudaStream_t st) {
+    if (!eng) return;
+    eng->wsf_owner_guard.owner = eng;
+    auto reg_w = [&](const M5LinearWeight& w) {
+        if (!w.data || w.rows == 0u || w.cols == 0u || (w.cols & 127u) != 0u) return;
+        if (w.format == M5_WEIGHT_MXFP8 && w.scale != nullptr) {
+            m5_prefill_register_immutable_wsf(eng, w.scale, w.rows, w.cols, /*is_nvfp4=*/false, st);
+        } else if (w.format == M5_WEIGHT_NVFP4) {
+            if (w.prefill_mxfp8_data != nullptr && w.prefill_mxfp8_scale != nullptr) {
+                m5_prefill_register_immutable_wsf(eng, w.prefill_mxfp8_scale, w.rows, w.cols, /*is_nvfp4=*/false, st);
+            } else if (w.scale != nullptr) {
+                m5_prefill_register_immutable_wsf(eng, w.scale, w.rows, w.cols, /*is_nvfp4=*/true, st);
+            }
+        }
+    };
+    for (const M5LayerWeights& lw : eng->layers) {
+        reg_w(lw.gdp_in_proj);
+        reg_w(lw.gdp_out_proj);
+        reg_w(lw.qkv_proj);
+        reg_w(lw.q_proj);
+        reg_w(lw.k_proj);
+        reg_w(lw.v_proj);
+        reg_w(lw.o_proj);
+        reg_w(lw.idx_q_proj);
+        reg_w(lw.idx_k_proj);
+        reg_w(lw.idx_w_proj);
+        reg_w(lw.mlp_up_proj);
+        reg_w(lw.mlp_down_proj);
+        reg_w(lw.fc1_latent_proj);
+        reg_w(lw.fc2_latent_proj);
+        reg_w(lw.shared_up_proj);
+        reg_w(lw.shared_down_proj);
+    }
+}
+
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T) {
+    if (!eng || eng->layers.empty()) return false;
+    register_engine_immutable_wsf(eng, eng->stream);
+    const M5ModelConfig& c = eng->cfg;
+    uint32_t max_K = c.hidden_size;
+    uint32_t max_M = c.hidden_size;
+    auto track_w = [&](const M5LinearWeight& w) {
+        if (!w.data) return;
+        if (w.cols > max_K) max_K = w.cols;
+        if (w.rows > max_M) max_M = w.rows;
+    };
+    for (const M5LayerWeights& lw : eng->layers) {
+        track_w(lw.gdp_in_proj);    track_w(lw.gdp_out_proj);
+        track_w(lw.qkv_proj);       track_w(lw.q_proj);
+        track_w(lw.k_proj);         track_w(lw.v_proj);
+        track_w(lw.o_proj);         track_w(lw.idx_q_proj);
+        track_w(lw.idx_k_proj);     track_w(lw.idx_w_proj);
+        track_w(lw.mlp_up_proj);    track_w(lw.mlp_down_proj);
+        track_w(lw.fc1_latent_proj); track_w(lw.fc2_latent_proj);
+        track_w(lw.shared_up_proj); track_w(lw.shared_down_proj);
+    }
+    const uint32_t prealloc_T = std::max(min_T, eng->max_work_tokens);
+    return m5_prefill_prealloc_for_capture(
+        prealloc_T, max_K, max_M,
+        c.n_routed_experts, c.num_experts_per_tok, c.moe_latent_size,
+        eng->stream);
+}
+
+bool warmup_prefill_chunk_graphs(M5Engine* eng) {
+    if (!eng) return false;
+    eng->prefill_graphs.destroy();
+    const uint32_t T = eng->opts.prefill_chunk;
+    if (!eng->opts.use_cuda_graph || !m5_prefill_graph_enabled() ||
+        T < 64u || T > eng->max_work_tokens || eng->layers.empty()) {
+        return true;
+    }
+
+    const M5ModelConfig& c = eng->cfg;
+    if (!ensure_prefill_capture_prealloc_for_t(eng, T)) {
+        return true; /* cleanly stay on eager prefill */
+    }
+    if (!ensure_decode_graph_resources(eng) || !eng->decode_graphs.capture_stream) {
+        return true;
+    }
+
+    M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    pg.breaks.clear();
+    for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
+        const M5LayerWeights& lw = eng->layers[l];
+        if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
+            pg.breaks.push_back(M5Engine::M5PrefillBreak{l, false, false});
+        } else if (lw.type == M5_LAYER_FULL_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_ATTN) {
+            pg.breaks.push_back(M5Engine::M5PrefillBreak{l, true, (c.index_topk > 0u && lw.has_indexer)});
+        }
+    }
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+    const uint32_t n_segs   = n_breaks + 1u;
+    pg.segs.resize(n_segs);
+    pg.captured_T   = T;
+    pg.has_straddle = (c.index_topk > 0u && T > c.index_topk);
+
+    cudaStream_t cap_st = eng->decode_graphs.capture_stream;
+    auto capture_one = [&](uint32_t seg_idx, uint32_t variant) -> bool {
+        M5DecodeGraphSlot& slot = pg.segs[seg_idx][variant];
+        if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        enqueue_prefill_segment(eng, seg_idx, T, variant, cap_st);
+        const cudaError_t ce = cudaStreamEndCapture(cap_st, &slot.graph);
+        if (ce != cudaSuccess || !slot.graph) {
+            if (slot.graph) { cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+        if (ie != cudaSuccess || !slot.exec) {
+            cudaGraphDestroy(slot.graph);
+            slot.graph = nullptr;
+            slot.exec  = nullptr;
+            cudaGetLastError();
+            slot.failed = true;
+            return false;
+        }
+        if (eng->stream) {
+            (void)cudaGraphUpload(slot.exec, eng->stream);
+        }
+        return true;
+    };
+
+    bool all_ok = true;
+    for (uint32_t s = 0u; s < n_breaks && all_ok; ++s) {
+        if (!capture_one(s, 0u)) { all_ok = false; break; }
+        if (pg.breaks[s].is_attn && pg.breaks[s].has_indexer) {
+            if (!capture_one(s, 1u)) { all_ok = false; break; }
+            if (pg.has_straddle && !capture_one(s, 2u)) { all_ok = false; break; }
+        }
+    }
+    if (all_ok) {
+        if (!capture_one(n_breaks, 0u) || !capture_one(n_breaks, 1u)) {
+            all_ok = false;
+        }
+    }
+
+    if (!all_ok) {
+        std::fprintf(stderr, "[m5_engine] Prefill chunk CUDA Graph warmup fell back to eager for T=%u\n", T);
+        pg.destroy();
+        return true;
+    }
+    pg.ready = true;
+    return true;
+}
+
+bool try_run_prefill_chunk_graphed(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
+                                   bool tail_last_only) {
+    if (!eng || !eng->opts.use_cuda_graph || !m5_prefill_graph_enabled()) return false;
+    const M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
+    if (!pg.ready || T != pg.captured_T) return false;
+
+    const M5ModelConfig& c = eng->cfg;
+    const bool has_sdsa    = (c.index_topk > 0u);
+    const bool need_sparse = has_sdsa && (start_pos + T > c.index_topk);
+    const bool is_straddle = need_sparse && (start_pos < c.index_topk);
+    if (is_straddle && !(start_pos == 0u && pg.has_straddle)) {
+        return false;
+    }
+
+    const uint32_t attn_var = !need_sparse ? 0u : (is_straddle ? 2u : 1u);
+    const uint32_t tail_var = tail_last_only ? 1u : 0u;
+    const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
+
+    const size_t conv_stride = (size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel - 1u);
+    const size_t ssm_stride  = (size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim;
+    const int32_t* page_table = eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq;
+    cudaStream_t st = eng->stream;
+
+    for (uint32_t s = 0u; s < n_breaks; ++s) {
+        const M5Engine::M5PrefillBreak& br = pg.breaks[s];
+        const uint32_t var = (br.is_attn && br.has_indexer) ? attn_var : 0u;
+        cudaGraphExec_t exec = pg.segs[s][var].exec;
+        if (!exec || cudaGraphLaunch(exec, st) != cudaSuccess) return false;
+
+        const M5LayerWeights& lw = eng->layers[br.layer_idx];
+        if (!br.is_attn) {
+            const uint32_t g = lw.gdp_idx;
+            launch_gdp_prefill(
+                eng->d_mixer_proj, lw.gdp_conv_w, lw.gdp_A_log, lw.gdp_dt_bias, lw.gdp_norm_w,
+                eng->gdp_conv_states[g] + (size_t)sess * conv_stride,
+                eng->gdp_ssm_states[g]  + (size_t)sess * ssm_stride,
+                eng->d_mixer_tmp, T,
+                c.gdp_num_heads, c.gdp_key_head_dim, c.gdp_head_dim,
+                c.gdp_conv_kernel, c.gdp_num_householder,
+                c.gdp_norm_eps, c.gdp_has_g_clamp, c.gdp_g_clamp_value, st);
+        } else {
+            const uint32_t a = lw.attn_idx;
+            const bool use_sdsa_l    = (c.index_topk > 0u && lw.has_indexer);
+            const bool need_sparse_l = use_sdsa_l && (start_pos + T > c.index_topk);
+            const uint32_t sdsa_row_off  = (need_sparse_l && start_pos < c.index_topk) ? (c.index_topk - start_pos) : 0u;
+            const uint32_t sdsa_t_sparse = need_sparse_l ? (T - sdsa_row_off) : 0u;
+
+            launch_kv_write_prefill_ex(
+                eng->d_k_buf, eng->d_v_buf, use_sdsa_l ? eng->d_idx_k : nullptr,
+                eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                use_sdsa_l ? eng->idx_k_pools[a] : nullptr,
+                (use_sdsa_l && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
+                page_table, start_pos, T,
+                M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
+
+            if (need_sparse_l) {
+                constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
+                const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
+                const size_t alloc_row_b  = alloc_stride * sizeof(float);
+                const uint32_t budget_rows = (alloc_row_b > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
+                    : eng->max_work_tokens;
+                const uint32_t alloc_rows = std::min<uint32_t>(
+                    eng->max_work_tokens,
+                    std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
+                const size_t cap_floats  = (size_t)alloc_rows * alloc_stride;
+                const size_t step_stride = ((size_t)(start_pos + T) + 3u) & ~size_t(3u);
+                uint32_t sub_cap = (step_stride > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, cap_floats / step_stride))
+                    : eng->max_work_tokens;
+                if (sub_cap >= 16u) sub_cap &= ~15u;
+                if (sub_cap == 0u)  sub_cap = 1u;
+                if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
+                    if (env[0] != '\0') {
+                        const unsigned long v = std::strtoul(env, nullptr, 10);
+                        if (v > 0ul && (uint32_t)v < sub_cap) sub_cap = (uint32_t)v;
+                    }
+                }
+                const uint32_t idx_q_stride = (lw.idx_multi_head ? lw.idx_n_heads : 1u) * c.index_head_dim;
+                for (uint32_t sub_off = 0u; sub_off < sdsa_t_sparse; sub_off += sub_cap) {
+                    const uint32_t sub_T = std::min(sub_cap, sdsa_t_sparse - sub_off);
+                    launch_sdsa_select_topk_ex(
+                        eng->d_idx_q + (size_t)sub_off * idx_q_stride,
+                        eng->idx_k_pools[a],
+                        eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                        page_table, start_pos + sdsa_row_off + sub_off, sub_T,
+                        M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
+                        eng->d_sdsa_scores,
+                        eng->d_sdsa_topk + (size_t)(sdsa_row_off + sub_off) * c.index_topk,
+                        eng->d_sdsa_counts + sdsa_row_off + sub_off,
+                        eng->idx_fp8, st,
+                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)sub_off * lw.idx_n_heads) : nullptr,
+                        lw.idx_n_heads);
+                }
+            }
+
+            launch_nope_mqa_prefill(
+                eng->d_q_buf, eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                page_table,
+                need_sparse_l ? eng->d_sdsa_topk : nullptr,
+                need_sparse_l ? eng->d_sdsa_counts : nullptr,
+                eng->d_mixer_tmp, start_pos, T,
+                c.num_attention_heads, c.head_dim,
+                M5_KV_PAGE_TOKENS, c.index_topk,
+                1.0f / std::sqrt((float)c.head_dim), eng->kv_fp8, st);
+        }
+    }
+
+    cudaGraphExec_t tail_exec = pg.segs[n_breaks][tail_var].exec;
+    return tail_exec != nullptr && cudaGraphLaunch(tail_exec, st) == cudaSuccess;
+}
+
 size_t kv_pg_data_b(const M5ModelConfig& c, bool fp8) {
     return (size_t)M5_KV_PAGE_TOKENS * c.head_dim * (fp8 ? 1u : 2u);
 }
@@ -3224,9 +3713,24 @@ bool m5_engine_ensure_graph_resources(M5Engine* eng) {
 bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     if (out_warmup_ms) *out_warmup_ms = 0.0;
     if (!eng) return false;
-    if (!eng->opts.use_cuda_graph) return true;
 
     const auto t0 = std::chrono::steady_clock::now();
+    /* Wave 23C: Build compact O(1) Tekken numeric token table once for Cycle/Counter Suffix. */
+    m5_ensure_vocab_num_table(eng);
+    /* Wave 22A: Pre-transpose immutable dense MXFP8/NVFP4 W_sf_T and init pinned token ring
+     * even when CUDA graphs are disabled so A/B runs get zero-sync chunk handoff & cached W_sf_T. */
+    register_engine_immutable_wsf(eng, eng->stream);
+    eng->prefill_tok_ring.init(eng->max_work_tokens);
+
+    if (!eng->opts.use_cuda_graph) {
+        cudaStreamSynchronize(eng->stream);
+        if (out_warmup_ms) {
+            *out_warmup_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        }
+        return true;
+    }
+
     if (!ensure_decode_graph_resources(eng)) return false;
 
     /* Ensure dummy warmup KV page(s) are physically backed before graph capture/upload. */
@@ -3317,7 +3821,6 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
             const uint32_t k_cap = (b == 1u) ? max_vk : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
             const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), k_cap);
             for (uint32_t k = 2u; k <= b_max_vk; ++k) {
-                if (b == 1u && !m5_mtp_is_b1_graph_kd(eng->mtp, k - 1u)) continue;
                 if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactFull)) ok = false;
                 if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactFull)) ok = false;
                 if (capture_q2 && (b * k) <= q2_max_t) {
@@ -3330,11 +3833,14 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                 }
             }
         }
-        /* Wave 21A: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32})
+        /* Wave 21A / 23C: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32, 64})
          * so high-confidence verbatim/structured jumps incur 0 lazy captures (dense & sparse). */
         const uint32_t bj_max_k = eng->suffix_runtime_enabled() ? m5_suffix_bigjump_max_k() : 0u;
         if (capture_q2 && bj_max_k >= 16u && m5_mtp_depth(eng->mtp) > 0u) {
-            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u};
+            if (bj_max_k >= 64u && eng->max_work_tokens >= 64u) {
+                (void)ensure_prefill_capture_prealloc_for_t(eng, 64u);
+            }
+            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u, 64u};
             for (uint32_t bj_k : bj_ks) {
                 if (bj_k > bj_max_k || bj_k > q2_max_t || bj_k > eng->max_work_tokens) continue;
                 if (!ensure_verify_graph(eng, 1u, bj_k, false, M5LmHeadMode::kQ2Greedy)) ok = false;
@@ -3401,7 +3907,12 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
         }
     }
 
+    /* Wave 22A: Pre-warm prefill chunk segment CUDA graphs (never executes kernels,
+     * leaves KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
+    if (!warmup_prefill_chunk_graphs(eng)) ok = false;
+
     cudaStreamSynchronize(eng->stream);
+    eng->prefill_tok_ring.mark_all_idle();
     eng->lazy_graph_captures.store(0ull, std::memory_order_relaxed);
     if (out_warmup_ms) {
         *out_warmup_ms = std::chrono::duration<double, std::milli>(
@@ -3412,6 +3923,7 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
 
 bool m5_engine_init_lm_head_q2(M5Engine* eng) {
     namespace q2ns = sparkles::sm121::lm_head_q2;
+    if (eng) m5_ensure_vocab_num_table(eng);
     if (!eng || !eng->opts.use_lm_head_q2) return true;
     const M5ModelConfig& c = eng->cfg;
     const M5LinearWeight& w = eng->lm_head;
@@ -3719,7 +4231,10 @@ uint64_t m5_engine_lazy_graph_captures(const M5Engine* eng) {
 }
 
 void m5_engine_sync_stream(M5Engine* eng) {
-    if (eng && eng->stream) cudaStreamSynchronize(eng->stream);
+    if (eng && eng->stream) {
+        cudaStreamSynchronize(eng->stream);
+        eng->prefill_tok_ring.mark_all_idle();
+    }
 }
 
 void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
@@ -4248,80 +4763,88 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     cudaStream_t st = eng->stream;
     if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
 
-    cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                 T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-
-    if (num_images > 0u && images && eng->vision && m5_vision_is_ready(eng->vision)) {
-        for (uint32_t im = 0u; im < num_images; ++im) {
-            const uint32_t img_start = images[im].meta.tok_offset;
-            const uint32_t img_len   = images[im].meta.tok_len;
-            if (img_len == 0u) continue;
-            const uint32_t gh = images[im].meta.grid_h;
-            const uint32_t gw = images[im].meta.grid_w;
-            /* Account for [IMG_BREAK] / [IMG_END] delimiters emitted after each row. */
-            const uint32_t span_len = (gh > 0u && gw > 0u)
-                ? std::max(img_len, gh * (gw + 1u))
-                : img_len;
-            const uint32_t img_end = img_start + span_len;
-            const uint32_t chunk_end = prompt_tok_offset + T;
-            if (img_end <= prompt_tok_offset || img_start >= chunk_end) continue;
-
-            __nv_bfloat16* d_vis_buf = eng->d_x_norm;
-            __nv_bfloat16* d_vis_tmp = nullptr;
-            if (img_len > eng->max_work_tokens) {
-                if (cudaMalloc(&d_vis_tmp, (size_t)img_len * c.hidden_size * sizeof(__nv_bfloat16)) != cudaSuccess) {
-                    return false;
-                }
-                d_vis_buf = d_vis_tmp;
-            }
-
-            uint32_t encoded_toks = 0u;
-            if (m5_vision_encode_to_gpu(eng->vision, images[im], d_vis_buf,
-                                        &encoded_toks, st) && encoded_toks > 0u) {
-                const uint32_t max_vis = std::min(encoded_toks, img_len);
-                /* Compute starting vision-token index if this chunk starts mid-image. */
-                uint32_t vis_idx = 0u;
-                if (prompt_tok_offset > img_start && gw > 0u) {
-                    const uint32_t rel = prompt_tok_offset - img_start;
-                    const uint32_t row_stride = gw + 1u;
-                    vis_idx = (rel / row_stride) * gw + std::min(rel % row_stride, gw);
-                }
-                const uint32_t t_begin = (img_start > prompt_tok_offset) ? (img_start - prompt_tok_offset) : 0u;
-                const uint32_t t_end   = std::min(T, img_end - prompt_tok_offset);
-
-                /* Scatter only into [IMG] token runs so [IMG_BREAK] / [IMG_END] stay intact. */
-                uint32_t t = t_begin;
-                while (t < t_end && vis_idx < max_vis) {
-                    if (tokens[t] != c.image_token_id) {
-                        ++t;
-                        continue;
-                    }
-                    const uint32_t run_start = t;
-                    uint32_t run_len = 0u;
-                    while (t < t_end && vis_idx + run_len < max_vis && tokens[t] == c.image_token_id) {
-                        ++t;
-                        ++run_len;
-                    }
-                    launch_scatter_vision_to_streams(
-                        d_vis_buf + (size_t)vis_idx * c.hidden_size,
-                        eng->d_streams, run_start, run_len,
-                        c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-                    vis_idx += run_len;
-                }
-            }
-            if (d_vis_tmp) {
-                cudaStreamSynchronize(st);
-                cudaFree(d_vis_tmp);
-            }
-        }
-    }
-
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
     const bool has_mtp_prefill = (eng->mtp && m5_mtp_is_ready(eng->mtp));
-    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill,
-                           /*tail_last_only=*/(!has_mtp_prefill && !dbg_layers));
+    const bool tail_last_only = (!has_mtp_prefill && !dbg_layers);
+
+    if (!eng->prefill_tok_ring.stage_tokens_async(tokens, T, eng->d_token_ids, st)) return false;
+
+    const bool ran_graphed = (num_images == 0u && !dbg_layers && !steer_prefill) &&
+                             try_run_prefill_chunk_graphed(eng, sess, start_pos, T, tail_last_only);
+    if (!ran_graphed) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+
+        if (num_images > 0u && images && eng->vision && m5_vision_is_ready(eng->vision)) {
+            for (uint32_t im = 0u; im < num_images; ++im) {
+                const uint32_t img_start = images[im].meta.tok_offset;
+                const uint32_t img_len   = images[im].meta.tok_len;
+                if (img_len == 0u) continue;
+                const uint32_t gh = images[im].meta.grid_h;
+                const uint32_t gw = images[im].meta.grid_w;
+                /* Account for [IMG_BREAK] / [IMG_END] delimiters emitted after each row. */
+                const uint32_t span_len = (gh > 0u && gw > 0u)
+                    ? std::max(img_len, gh * (gw + 1u))
+                    : img_len;
+                const uint32_t img_end = img_start + span_len;
+                const uint32_t chunk_end = prompt_tok_offset + T;
+                if (img_end <= prompt_tok_offset || img_start >= chunk_end) continue;
+
+                __nv_bfloat16* d_vis_buf = eng->d_x_norm;
+                __nv_bfloat16* d_vis_tmp = nullptr;
+                if (img_len > eng->max_work_tokens) {
+                    if (cudaMalloc(&d_vis_tmp, (size_t)img_len * c.hidden_size * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                        return false;
+                    }
+                    d_vis_buf = d_vis_tmp;
+                }
+
+                uint32_t encoded_toks = 0u;
+                if (m5_vision_encode_to_gpu(eng->vision, images[im], d_vis_buf,
+                                            &encoded_toks, st) && encoded_toks > 0u) {
+                    const uint32_t max_vis = std::min(encoded_toks, img_len);
+                    /* Compute starting vision-token index if this chunk starts mid-image. */
+                    uint32_t vis_idx = 0u;
+                    if (prompt_tok_offset > img_start && gw > 0u) {
+                        const uint32_t rel = prompt_tok_offset - img_start;
+                        const uint32_t row_stride = gw + 1u;
+                        vis_idx = (rel / row_stride) * gw + std::min(rel % row_stride, gw);
+                    }
+                    const uint32_t t_begin = (img_start > prompt_tok_offset) ? (img_start - prompt_tok_offset) : 0u;
+                    const uint32_t t_end   = std::min(T, img_end - prompt_tok_offset);
+
+                    /* Scatter only into [IMG] token runs so [IMG_BREAK] / [IMG_END] stay intact. */
+                    uint32_t t = t_begin;
+                    while (t < t_end && vis_idx < max_vis) {
+                        if (tokens[t] != c.image_token_id) {
+                            ++t;
+                            continue;
+                        }
+                        const uint32_t run_start = t;
+                        uint32_t run_len = 0u;
+                        while (t < t_end && vis_idx + run_len < max_vis && tokens[t] == c.image_token_id) {
+                            ++t;
+                            ++run_len;
+                        }
+                        launch_scatter_vision_to_streams(
+                            d_vis_buf + (size_t)vis_idx * c.hidden_size,
+                            eng->d_streams, run_start, run_len,
+                            c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+                        vis_idx += run_len;
+                    }
+                }
+                if (d_vis_tmp) {
+                    cudaStreamSynchronize(st);
+                    eng->prefill_tok_ring.mark_all_idle();
+                    cudaFree(d_vis_tmp);
+                }
+            }
+        }
+
+        run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill,
+                               /*tail_last_only=*/tail_last_only);
+    }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
@@ -4355,6 +4878,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         int32_t tok = 0;
         cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
+        eng->prefill_tok_ring.mark_all_idle();
         eng->observe_slot_suffix_cur(sess, start_pos + T, tok);
         if (next_token_out) *next_token_out = tok;
         captured_tok    = tok;
@@ -4493,13 +5017,15 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
     cudaStream_t st = eng->stream;
     if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
 
-    cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                 T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
-    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
+    if (!eng->prefill_tok_ring.stage_tokens_async(tokens, T, eng->d_token_ids, st)) return false;
+    if (!((!dbg_layers && !steer_prefill) &&
+          try_run_prefill_chunk_graphed(eng, sess, start_pos, T, /*tail_last_only=*/false))) {
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+        run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
+    }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
@@ -4569,6 +5095,7 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
         cudaMemcpyAsync(out_logprobs + r0, d_lp_buf, (size_t)mb * sizeof(float),
                         cudaMemcpyDeviceToHost, st);
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        eng->prefill_tok_ring.mark_all_idle();
 
         if (is_last_tile && compute_next_token) {
             float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * c.vocab_size;
@@ -5862,12 +6389,9 @@ bool m5_engine_eval_logits(M5Engine* eng,
     uint32_t offset = 0u;
     while (offset < T) {
         const uint32_t chunk = std::min(T - offset, chunk_cap);
-        if (cudaMemcpyAsync(eng->d_token_ids, tokens + offset,
-                            chunk * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        if (!eng->prefill_tok_ring.stage_tokens_async(tokens + offset, chunk, eng->d_token_ids, st)) {
             return false;
         }
-        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
-                                     chunk, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
 
         const bool is_last_chunk = (offset + chunk == T);
         const bool dbg_this = (dump_layer_debug || g_m5_debug_layers.load(std::memory_order_relaxed)) && is_last_chunk;
@@ -5880,8 +6404,14 @@ bool m5_engine_eval_logits(M5Engine* eng,
                 break;
             }
         }
-        run_single_slot_layers(eng, 0u, offset, chunk, dbg_this, steer_prefill,
-                               /*tail_last_only=*/(!has_mtp_eval && !dbg_this && !need_non_last_eval));
+        const bool tail_last_only = (!has_mtp_eval && !dbg_this && !need_non_last_eval);
+        if (!((!dbg_this && !steer_prefill) &&
+              try_run_prefill_chunk_graphed(eng, 0u, offset, chunk, tail_last_only))) {
+            launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                         chunk, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+            run_single_slot_layers(eng, 0u, offset, chunk, dbg_this, steer_prefill,
+                                   /*tail_last_only=*/tail_last_only);
+        }
         eng->sess_pos[0] = offset + chunk;
         if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
             if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, 0u, offset,
@@ -5929,6 +6459,7 @@ bool m5_engine_eval_logits(M5Engine* eng,
                     return false;
                 }
                 if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+                eng->prefill_tok_ring.mark_all_idle();
                 *out_next_token = tok;
             }
         }

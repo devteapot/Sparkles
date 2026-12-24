@@ -116,6 +116,14 @@ public:
     virtual uint32_t session_pos(uint32_t sess) const = 0;
     virtual bool     set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) = 0;
     virtual bool     copy_kv_page(int32_t dst_page, int32_t src_page) = 0;
+    /* Optional demand-paged KV VMM trim hook: unmaps trailing physical VMM chunks
+     * strictly above page index `max_live_page_plus_one` (0 = all pages free).
+     * Implementations must synchronize in-flight GPU work before unmapping.
+     * Returns physical bytes freed (default 0 = unsupported / no-op). */
+    virtual size_t   trim_kv_vmm(uint32_t max_live_page_plus_one) {
+        (void)max_live_page_plus_one;
+        return 0u;
+    }
 
     /* ---- 4. Opaque Hybrid / Recurrent State Snapshots ----
      * Pure paged-KV models (uses_state_snapshots == false) need only update
