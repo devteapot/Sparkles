@@ -162,6 +162,10 @@ public:
         return qwen4_engine_copy_kv_page(eng_, dst_page, src_page);
     }
 
+    size_t trim_kv_vmm(uint32_t max_live_page_plus_one) override {
+        return qwen4_engine_trim_kv_vmm(eng_, max_live_page_plus_one);
+    }
+
     BackendSnapshot alloc_snapshot() override {
         return static_cast<BackendSnapshot>(qwen4_engine_alloc_snapshot(eng_));
     }
