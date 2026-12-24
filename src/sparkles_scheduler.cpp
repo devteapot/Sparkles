@@ -2676,41 +2676,25 @@ struct SparklesScheduler::Impl {
                     save_ckpt_type = 2u;
                 }
             }
-            /* 3. Prompt-end replay checkpoint (raw completions & chat completions, never mid-image):
-             *   - Long raw prompts (>= 1024 tokens): exact N-1 checkpoint with NO +48u cliff after
-             *     periodic/chunk boundaries (fires whenever pre_tail > ar.prefill_offset, e.g.
-             *     8,225 -> 8,224) so immediate replay re-prefills 1 token instead of 33..48 tokens.
-             *   - Short raw prompts (128..1023 tokens): 16-aligned pre-tail keeping both sides
-             *     >= 48 tokens on the Tensor-Core prefill path (preserves BF16/disk-store parity).
-             *   - Chat prompts (non-empty turn_checkpoints, N >= 64, SPARKLES_CKPT_NMINUS1_CHAT=1):
-             *     exact N-1 checkpoint after all turn anchors & periodic boundaries in this chunk
-             *     (saved in 2Q Tier-0 probation until reused so shared system prefixes stay pinned!). */
-            if (save_ckpt_type == 0u) {
-                const bool is_raw = ar.spec.turn_checkpoints.empty();
-                if (is_raw && total_len >= 128u) {
-                    const bool exact_nminus1 = (total_len >= 1024u);
-                    uint32_t pre_tail = exact_nminus1
-                        ? (total_len - 1u)
-                        : (((total_len - 48u) / page_tokens) * page_tokens);
-                    if (!ar.images.empty()) {
-                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
-                    }
-                    const uint32_t min_delta = exact_nminus1 ? 1u : 48u;
-                    if (pre_tail >= ar.prefill_offset + min_delta && pre_tail < total_len &&
-                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
-                        chunk = pre_tail - ar.prefill_offset;
-                        save_ckpt_type = 3u;
-                    }
-                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= ckpt_nminus1_chat_min_tokens()) {
-                    uint32_t pre_tail = total_len - 1u;
-                    if (!ar.images.empty()) {
-                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
-                    }
-                    if (pre_tail > ar.prefill_offset && pre_tail < total_len &&
-                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
-                        chunk = pre_tail - ar.prefill_offset;
-                        save_ckpt_type = 3u;
-                    }
+            /* 3. Prompt-end replay checkpoint (all raw completions & single-/multi-turn chat, never mid-image):
+             *   - Exact N-1 checkpoint whenever SPARKLES_CKPT_NMINUS1_CHAT=1 (default) and
+             *     total_len >= ckpt_nminus1_chat_min_tokens() (default 192u, covering short(256)
+             *     1-message and multi-turn chat warm replay while keeping tiny prompts < 192t
+             *     free of extra prefill splits). Fires whenever pre_tail > ar.prefill_offset
+             *     (no +48u cliff after periodic/chunk boundaries, e.g. 8,225 -> 8,224) so immediate
+             *     replay re-prefills 1 token instead of 33..48+ tokens.
+             *   - Multi-turn chat prompts (non-empty turn_checkpoints) save N-1 in 2Q Tier-0
+             *     probation until reused so shared system prefixes stay pinned. */
+            if (save_ckpt_type == 0u && ckpt_nminus1_chat_enabled() &&
+                total_len >= ckpt_nminus1_chat_min_tokens()) {
+                uint32_t pre_tail = total_len - 1u;
+                if (!ar.images.empty()) {
+                    pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                }
+                if (pre_tail > ar.prefill_offset && pre_tail < total_len &&
+                    pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
+                    chunk = pre_tail - ar.prefill_offset;
+                    save_ckpt_type = 3u;
                 }
             }
         }
