@@ -1826,20 +1826,54 @@ static void run_affq4_topp_certification(
         }
     }
 
-    /* Heterogeneous mixed-batch test: top_p-only + min_p>0 (+ top_k=20 in full mode) in ONE call!
-     * Note: in --sanitizer mode (test_all_configs==false), keep row 2 on top_p-only (T=0.6, top_p=0.80)
-     * to avoid tripping pre-existing race/barrier bug in src/core/lm_head_pca32.cuh:1471 (k_q4_topk_seed_ctas). */
+    /* Exact top_k > 0 && min_p == 0 certification (exercises k_q4_topk_seed_ctas in both normal & --sanitizer modes!) */
+    {
+        const uint32_t Ttk = std::min<uint32_t>(max_T, 4u);
+        const uint32_t tk  = 20u;
+        CUDA_CHECK(cudaMemsetAsync(d_out_logits, 0, (size_t)Ttk * V * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_out_flags,  0, Ttk * sizeof(uint32_t), stream));
+        runner.launch_uniform(d_x, Ttk, 0.8f, 0.95f, 0.0f, tk, d_out_logits, d_out_flags, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<uint32_t> tk_flg(Ttk);
+        CUDA_CHECK(cudaMemcpy(h_out.data(),  d_out_logits, (size_t)Ttk * V * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tk_flg.data(), d_out_flags,  Ttk * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        for (uint32_t t = 0u; t < Ttk; ++t) {
+            const float* rr = h_ref.data() + (size_t)t * V;
+            const float* oo = h_out.data() + (size_t)t * V;
+            std::vector<std::pair<float, int32_t>> ref_top(V);
+            for (uint32_t v = 0u; v < V; ++v) {
+                ref_top[v] = {rr[v], -(int32_t)v};
+                if (std::isfinite(oo[v])) {
+                    TEST_ASSERT(oo[v] == rr[v], "[%s TopK row=%u v=%u] logit mismatch: %.8f vs %.8f",
+                                name, t, v, oo[v], rr[v]);
+                } else {
+                    TEST_ASSERT(std::isinf(oo[v]) && oo[v] < 0.0f && tk_flg[t] == 0u,
+                                "[%s TopK row=%u v=%u] unexpected non-finite %.6g (flag=0x%x)",
+                                name, t, v, oo[v], tk_flg[t]);
+                }
+            }
+            std::nth_element(ref_top.begin(), ref_top.begin() + tk, ref_top.end(),
+                             [](const auto& a, const auto& b) { return a > b; });
+            for (uint32_t k = 0u; k < tk; ++k) {
+                const uint32_t vid = (uint32_t)(-ref_top[k].second);
+                TEST_ASSERT(std::isfinite(oo[vid]) && oo[vid] == rr[vid],
+                            "[%s TopK row=%u] missing exact top-%u token %u (out=%.6g ref=%.6g flag=0x%x)",
+                            name, t, tk, vid, oo[vid], rr[vid], tk_flg[t]);
+            }
+        }
+        std::printf("  [PASS] Exact top_k=%u (min_p=0, k_q4_topk_seed_ctas) T=%u: all top-%u logits bit-exact\n",
+                    tk, Ttk, tk);
+    }
+
+    /* Heterogeneous mixed-batch test: top_p-only + min_p>0 + top_k=20 in ONE call (both full & --sanitizer modes)! */
 #ifdef TEST_QWEN4_AFFQ4_WRAPPER
     if (max_T >= 4u) {
         const uint32_t Tm = 4u;
         Qwen4AffQ4RowParams h_mp[4]{};
         h_mp[0].temperature = 0.7f; h_mp[0].top_p = 0.95f; h_mp[0].min_p = 0.0f;  h_mp[0].top_k = 0u;  /* top_p-only */
         h_mp[1].temperature = 0.7f; h_mp[1].top_p = 1.00f; h_mp[1].min_p = 0.05f; h_mp[1].top_k = 0u;  /* min_p */
-        if (test_all_configs) {
-            h_mp[2].temperature = 0.8f; h_mp[2].top_p = 0.95f; h_mp[2].min_p = 0.0f;  h_mp[2].top_k = 20u; /* top_k */
-        } else {
-            h_mp[2].temperature = 0.6f; h_mp[2].top_p = 0.80f; h_mp[2].min_p = 0.0f;  h_mp[2].top_k = 0u;  /* top_p-only */
-        }
+        h_mp[2].temperature = 0.8f; h_mp[2].top_p = 0.95f; h_mp[2].min_p = 0.0f;  h_mp[2].top_k = 20u; /* top_k */
         h_mp[3].temperature = 1.0f; h_mp[3].top_p = 0.90f; h_mp[3].min_p = 0.0f;  h_mp[3].top_k = 0u;  /* top_p-only */
 
         Qwen4AffQ4RowParams* d_mp = nullptr;

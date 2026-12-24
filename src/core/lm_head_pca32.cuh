@@ -1468,7 +1468,9 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
                 }
             }
             __syncthreads();
-            if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) >= 256u) {
+            const bool need_compact = (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) >= 256u);
+            __syncthreads();
+            if (need_compact) {
                 compact_to_64();
             }
         }
@@ -1504,7 +1506,9 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
         return;
     }
 
-    if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) > kTopKSeedCount) {
+    const bool need_final_compact = (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) > kTopKSeedCount);
+    __syncthreads();
+    if (need_final_compact) {
         compact_to_64();
     }
 

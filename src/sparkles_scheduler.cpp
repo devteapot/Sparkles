@@ -2676,25 +2676,44 @@ struct SparklesScheduler::Impl {
                     save_ckpt_type = 2u;
                 }
             }
-            /* 3. Prompt-end replay checkpoint (all raw completions & single-/multi-turn chat, never mid-image):
-             *   - Exact N-1 checkpoint whenever SPARKLES_CKPT_NMINUS1_CHAT=1 (default) and
-             *     total_len >= ckpt_nminus1_chat_min_tokens() (default 192u, covering short(256)
-             *     1-message and multi-turn chat warm replay while keeping tiny prompts < 192t
-             *     free of extra prefill splits). Fires whenever pre_tail > ar.prefill_offset
-             *     (no +48u cliff after periodic/chunk boundaries, e.g. 8,225 -> 8,224) so immediate
-             *     replay re-prefills 1 token instead of 33..48+ tokens.
-             *   - Multi-turn chat prompts (non-empty turn_checkpoints) save N-1 in 2Q Tier-0
-             *     probation until reused so shared system prefixes stay pinned. */
-            if (save_ckpt_type == 0u && ckpt_nminus1_chat_enabled() &&
-                total_len >= ckpt_nminus1_chat_min_tokens()) {
-                uint32_t pre_tail = total_len - 1u;
-                if (!ar.images.empty()) {
-                    pre_tail = snap_pos_past_image(ar.images, pre_tail);
-                }
-                if (pre_tail > ar.prefill_offset && pre_tail < total_len &&
-                    pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
-                    chunk = pre_tail - ar.prefill_offset;
-                    save_ckpt_type = 3u;
+            /* 3. Prompt-end replay checkpoint (raw completions & single-/multi-turn chat, never mid-image):
+             *   - Long raw completions (>= 1024 tokens): exact N-1 checkpoint with NO +48u cliff after
+             *     periodic/chunk boundaries (fires whenever pre_tail > ar.prefill_offset, e.g.
+             *     8,225 -> 8,224) so immediate replay re-prefills 1 token instead of 33..48 tokens.
+             *   - Short raw completions (128..1023 tokens, turn_checkpoints & rendered_bytes both empty):
+             *     16-aligned pre-tail keeping both sides >= 48 tokens on the Tensor-Core prefill path
+             *     (preserves FP8 sparse / BF16 GDN / disk-store parity).
+             *   - Single-turn & multi-turn chat prompts (non-empty turn_checkpoints OR rendered_bytes,
+             *     N >= ckpt_nminus1_chat_min_tokens() = 192, SPARKLES_CKPT_NMINUS1_CHAT=1):
+             *     exact N-1 checkpoint so short(256) 1-message and multi-turn chat warm replay
+             *     re-prefill 1 token instead of 256 while tiny chat prompts (< 192t) stay unsplit. */
+            if (save_ckpt_type == 0u) {
+                const bool is_raw = ar.spec.turn_checkpoints.empty() && ar.spec.rendered_bytes.empty();
+                if (is_raw && total_len >= 128u) {
+                    const bool exact_nminus1 = (total_len >= 1024u);
+                    uint32_t pre_tail = exact_nminus1
+                        ? (total_len - 1u)
+                        : (((total_len - 48u) / page_tokens) * page_tokens);
+                    if (!ar.images.empty()) {
+                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                    }
+                    const uint32_t min_delta = exact_nminus1 ? 1u : 48u;
+                    if (pre_tail >= ar.prefill_offset + min_delta && pre_tail < total_len &&
+                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
+                        chunk = pre_tail - ar.prefill_offset;
+                        save_ckpt_type = 3u;
+                    }
+                } else if (!is_raw && ckpt_nminus1_chat_enabled() &&
+                           total_len >= ckpt_nminus1_chat_min_tokens()) {
+                    uint32_t pre_tail = total_len - 1u;
+                    if (!ar.images.empty()) {
+                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                    }
+                    if (pre_tail > ar.prefill_offset && pre_tail < total_len &&
+                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
+                        chunk = pre_tail - ar.prefill_offset;
+                        save_ckpt_type = 3u;
+                    }
                 }
             }
         }
@@ -3239,8 +3258,10 @@ struct SparklesScheduler::Impl {
 
         /* Pass 1: Assign bounded progress slice to starved slots (leaving room for short turns in same wave),
          * then pack non-starved slots greedily in strict SRPT order up to budget & max_wave_seqs.
-         * Account for checkpoint boundary snaps upfront via plan_slot_prefill_chunk() so unused
-         * budget from a checkpoint-snapped slot is immediately packed by the next slot in the wave! */
+         * Account for checkpoint boundary snaps upfront via plan_slot_prefill_chunk(): only redistribute
+         * unused snap budget to later slots when the snapped slice underfills <50% of the wave budget so
+         * an already TC-saturated leader (>= budget/2) is never HoL-delayed by speculative chunks of later
+         * long streams (which hurt Staggered C4 intermediate TTFT by +104..184 ms with zero wall gain). */
         std::vector<bool> hit_ckpt(K, false);
         for (size_t i = 0u; i < K && rem_budget > 0u && active_in_wave < max_wave_seqs; ++i) {
             const uint32_t cap_i = is_starved[i] ? std::min(rem[i], starve_cap) : rem[i];
@@ -3254,7 +3275,8 @@ struct SparklesScheduler::Impl {
                 if (planned > 0u) {
                     alloc[i]    = planned;
                     hit_ckpt[i] = (ckpt_t != 0u);
-                    rem_budget -= planned;
+                    const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
+                    rem_budget -= charge;
                     ++active_in_wave;
                 }
             }
@@ -3476,7 +3498,8 @@ struct SparklesScheduler::Impl {
                 if (planned > 0u) {
                     alloc[i]    = planned;
                     hit_ckpt[i] = (ckpt_t != 0u);
-                    rem_budget -= planned;
+                    const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
+                    rem_budget -= charge;
                     ++active_in_wave;
                 }
             }

@@ -195,7 +195,7 @@ $(BUILD_DIR)/test_json_schema_grammar: tests/test_json_schema_grammar.cpp $(CORE
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_lm_head_q2: tests/test_lm_head_q2.cu src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/test_lm_head_q2: tests/test_lm_head_q2.cu src/core/lm_head_q2.cuh src/core/lm_head_pca32.cuh src/core/sm121_primitives.cuh Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_sm121_nvfp4_prefill: tests/test_sm121_nvfp4_prefill.cu src/core/sm121_nvfp4_prefill.cuh src/core/sm121_primitives.cuh Makefile | $(BUILD_DIR)

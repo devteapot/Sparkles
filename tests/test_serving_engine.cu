@@ -8843,32 +8843,34 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(c2 == 255u);
         assert(sched.stats(false).total_prefill_tokens - pref_before == 1ull);
 
-        /* 2) 256-token 1-message / raw prompt (turn_checkpoints.empty(), >= 192u): MUST ALSO save N-1=255 & replay with 255 cached! */
+        /* 2) 256-token 1-message chat prompt (turn_checkpoints.empty(), non-empty rendered_bytes, >= 192u):
+         *    MUST ALSO save N-1=255 & replay with 255 cached! */
         be.saved_positions.clear();
-        RequestSpec r256_raw{};
-        r256_raw.prompt_tokens.resize(256u);
-        for (uint32_t i = 0u; i < 256u; ++i) r256_raw.prompt_tokens[i] = (int32_t)(2000u + (i % 500u));
-        r256_raw.max_tokens = 4u;
-        r256_raw.ignore_eos = true;
+        RequestSpec r256_chat1{};
+        r256_chat1.prompt_tokens.resize(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) r256_chat1.prompt_tokens[i] = (int32_t)(2000u + (i % 500u));
+        r256_chat1.rendered_bytes = "<|im_start|>user\nshort256<|im_end|>\n<|im_start|>assistant\n";
+        r256_chat1.max_tokens = 4u;
+        r256_chat1.ignore_eos = true;
 
-        auto hr1 = sched.submit(r256_raw);
+        auto hr1 = sched.submit(r256_chat1);
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> or1 = collect_tokens(hr1);
         assert(or1.size() == 4u);
-        bool saw_255_raw = false;
+        bool saw_255_chat1 = false;
         for (uint32_t sp_pos : be.saved_positions) {
-            if (sp_pos == 255u) saw_255_raw = true;
+            if (sp_pos == 255u) saw_255_chat1 = true;
         }
-        assert(saw_255_raw);
+        assert(saw_255_chat1);
 
-        const uint64_t pref_before_raw = sched.stats(false).total_prefill_tokens;
-        auto hr2 = sched.submit(r256_raw);
+        const uint64_t pref_before_chat1 = sched.stats(false).total_prefill_tokens;
+        auto hr2 = sched.submit(r256_chat1);
         while (sched.has_pending_work()) sched.step_once();
         uint32_t cr2 = 0u;
         const std::vector<int32_t> or2 = collect_tokens(hr2, &cr2);
         assert(or2 == or1);
         assert(cr2 == 255u);
-        assert(sched.stats(false).total_prefill_tokens - pref_before_raw == 1ull);
+        assert(sched.stats(false).total_prefill_tokens - pref_before_chat1 == 1ull);
 
         /* 3) 128-token tiny multi-turn chat prompt (< 192u): MUST NOT split at N-1=127 */
         be.saved_positions.clear();
@@ -8885,14 +8887,15 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
             assert(sp_pos != 127u);
         }
 
-        /* 4) 128-token tiny 1-message / raw prompt (turn_checkpoints.empty(), < 192u): MUST stay unsplit */
+        /* 4) 128-token tiny 1-message chat prompt (turn_checkpoints.empty(), rendered_bytes non-empty, < 192u): MUST stay unsplit */
         be.saved_positions.clear();
-        RequestSpec r128_raw{};
-        r128_raw.prompt_tokens.resize(128u);
-        for (uint32_t i = 0u; i < 128u; ++i) r128_raw.prompt_tokens[i] = (int32_t)(3000u + (i % 500u));
-        r128_raw.max_tokens = 2u;
-        r128_raw.ignore_eos = true;
-        auto h4 = sched.submit(r128_raw);
+        RequestSpec r128_chat1{};
+        r128_chat1.prompt_tokens.resize(128u);
+        for (uint32_t i = 0u; i < 128u; ++i) r128_chat1.prompt_tokens[i] = (int32_t)(3000u + (i % 500u));
+        r128_chat1.rendered_bytes = "<|im_start|>user\nshort128<|im_end|>\n<|im_start|>assistant\n";
+        r128_chat1.max_tokens = 2u;
+        r128_chat1.ignore_eos = true;
+        auto h4 = sched.submit(r128_chat1);
         while (sched.has_pending_work()) sched.step_once();
         assert(collect_tokens(h4).size() == 2u);
         for (uint32_t sp_pos : be.saved_positions) {
