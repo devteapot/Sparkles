@@ -22,10 +22,13 @@
 #include "m5_safetensors.h"
 #include "m5_vision.h"
 #include "core/suffix_draft.h"
+#include "core/vmm_slab.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <memory>
+#include <mutex>
 #endif
 
 /* Wave 23C: Opt-in Cycle & Advancing-Counter Suffix Detector toggle (default OFF so
@@ -1356,6 +1359,51 @@ struct M5SteerBank {
 
 struct M5LmHeadQ2State;
 
+/* Engine-owned zero-lcuda VmmSlab backing for paged KV + DSA indexer pools and
+ * per-slot GDP conv/SSM states, plus bucketed-decode pad-slot metadata.
+ * Destroyed automatically by ~M5Engine() inside m5_engine_free(). */
+struct M5EngineVmmState {
+    static constexpr uint32_t MAX_BUCKET_PAD_SLOTS = 7u; /* max(12-9, 16-13, 24-17, 32-25) = 7 */
+
+    /* Paged KV + DSA indexer VMM slabs (supports trim_above via M5Backend::trim_kv_vmm) */
+    bool                                            kv_active      = false;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> kv_slabs;
+    std::vector<sparkles::VmmSlab*>                 kv_data_slabs;
+    std::vector<sparkles::VmmSlab*>                 kv_scale_slabs;
+    std::vector<sparkles::VmmSlab*>                 idx_k_slabs;
+    std::vector<sparkles::VmmSlab*>                 idx_k_scale_slabs;
+    size_t                                          pg_data_b      = 0u;
+    size_t                                          pg_scale_b     = 0u;
+    size_t                                          pg_idx_b       = 0u;
+    size_t                                          pg_idx_scale_b = 0u;
+    uint32_t                                        kv_pool_pages  = 0u;
+    std::atomic<uint32_t>                           kv_mapped_pages{0u};
+    std::atomic<uint64_t>                           kv_mapped_bytes{0ull};
+    uint64_t                                        kv_reserved_bytes = 0ull;
+    mutable std::mutex                              kv_mu;
+
+    /* Demand-paged GDP recurrent state VMM slabs (per-layer, slot 0 mapped at boot) */
+    bool                                            gdp_active        = false;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> gdp_conv_slabs;
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> gdp_ssm_slabs;
+    size_t                                          gdp_conv_stride_b = 0u;
+    size_t                                          gdp_ssm_stride_b  = 0u;
+    uint32_t                                        gdp_total_slots   = 0u;
+    std::vector<uint8_t>                            gdp_slot_mapped; /* [gdp_total_slots] protected by gdp_mu */
+    std::atomic<uint32_t>                           gdp_contig_slots{0u};
+    std::atomic<uint64_t>                           gdp_mapped_bytes{0ull};
+    mutable std::mutex                              gdp_mu;
+
+    /* Bucketed B=9..32 -> {12, 16, 24, 32} isolated scratch pad slots [max_batch .. max_batch+count-1] */
+    uint32_t                                        pad_slot_base     = 0u;
+    uint32_t                                        pad_slot_count    = 0u;
+    bool                                            pad_slot_ready    = false;
+
+    M5EngineVmmState() = default;
+    M5EngineVmmState(const M5EngineVmmState&) = delete;
+    M5EngineVmmState& operator=(const M5EngineVmmState&) = delete;
+};
+
 struct M5Engine {
     M5ModelConfig    cfg{};
     M5RuntimeOptions opts{};
@@ -1657,6 +1705,7 @@ struct M5Engine {
     M5PrefillGraphCache   prefill_graphs{};
     M5PrefillTokenRing    prefill_tok_ring{};
     M5WsfOwnerGuard       wsf_owner_guard{};
+    M5EngineVmmState      vmm{};
 
     /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (owned by m5_engine.cu) */
     M5LmHeadQ2State*      q2_lm_head = nullptr;
