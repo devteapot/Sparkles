@@ -4283,7 +4283,8 @@ static void print_usage(const char* prog) {
         "  --chat-template <arg>        Jinja .jinja file path, 'auto', 'native', or backend alias (default: auto)\n"
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 32)\n"
         "  --max-ctx <N>                Max context length per request (default: 1048576)\n"
-        "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
+        "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256; alias --mixed-prefill-quantum)\n"
+        "  --concurrent-prefill-quantum <N> Prefill chunk cap when decodes active & backlog >= 1024 (default: 1024)\n"
         "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, backend default))\n"
         "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
@@ -4338,11 +4339,13 @@ int main(int argc, char** argv) {
 
     SchedulerConfig scfg{};
     scfg.mixed_prefill_quantum      = 256u;
+    scfg.concurrent_prefill_quantum = 1024u;
     scfg.solo_prefill_quantum       = 4096u;
     scfg.periodic_checkpoint_stride = 8192u;
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
     bool prefill_chunk_explicit     = false;
+    bool concurrent_quantum_explicit = false;
     bool qwen4_card_defaults        = false;
     bool no_pin_pcores              = false;
 
@@ -4382,8 +4385,14 @@ int main(int argc, char** argv) {
             common.max_batch = std::max(1u, std::min(32u, (uint32_t)strtoul(need(a), nullptr, 10)));
         } else if (strcmp(a, "--max-ctx") == 0) {
             common.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
-        } else if (strcmp(a, "--prefill-quantum") == 0) {
+        } else if (strcmp(a, "--prefill-quantum") == 0 || strcmp(a, "--mixed-prefill-quantum") == 0) {
             scfg.mixed_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
+            if (!concurrent_quantum_explicit) {
+                scfg.concurrent_prefill_quantum = scfg.mixed_prefill_quantum;
+            }
+        } else if (strcmp(a, "--concurrent-prefill-quantum") == 0) {
+            scfg.concurrent_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
+            concurrent_quantum_explicit = true;
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
             prefill_chunk_explicit = true;
@@ -4691,8 +4700,8 @@ int main(int argc, char** argv) {
         pin_current_thread_to_cpus(http_pcores);
     }
 
-    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (session=%s, workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
-            host.c_str(), port, ctx.session_id.c_str(), num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
+    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (session=%s, workers=%u, async_sse=1, mixed_quantum=%u, concurrent_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
+            host.c_str(), port, ctx.session_id.c_str(), num_workers, scfg.mixed_prefill_quantum, scfg.concurrent_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
     fflush(stderr);
 
     osc_guard.on_listening(argc, argv);
