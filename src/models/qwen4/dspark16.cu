@@ -493,7 +493,7 @@ struct DS16EngramDeviceDesc {
 };
 
 struct DS16RopeArgs {
-    float freq[64];
+    double freq[64]; /* FP64 inv_freq for <1e-6 RoPE phase accuracy through 512K..1M+ context */
 };
 
 static DS16RopeArgs ds16_make_rope_args(uint32_t head_dim, float theta) {
@@ -501,9 +501,16 @@ static DS16RopeArgs ds16_make_rope_args(uint32_t head_dim, float theta) {
     const double log_theta = log((double)theta);
     const uint32_t half = head_dim >> 1;
     for (uint32_t i = 0u; i < half && i < 64u; ++i) {
-        r.freq[i] = (float)exp(-2.0 * log_theta * (double)i / (double)head_dim);
+        r.freq[i] = exp(-2.0 * log_theta * (double)i / (double)head_dim);
     }
     return r;
+}
+
+static __device__ __forceinline__ void ds16_rope_sincos(int64_t pos, double freq, float& sn, float& cs) {
+    const double angle = (double)pos * freq;
+    const double turns = rint(angle * 0.159154943091895335768883763372514362);
+    const double rem   = fma(-turns, 6.283185307179586476925286766559005768, angle);
+    __sincosf((float)rem, &sn, &cs);
 }
 
 static __device__ __forceinline__ float ds16_fast_silu(float x) {
@@ -3247,12 +3254,8 @@ ds16_k_norm_rope_store_all_layers_kernel(
 
     const int64_t base_pos = (d_pos0 != nullptr) ? (int64_t)(*d_pos0) : host_start_pos;
     const int64_t pos      = base_pos + (int64_t)tok;
-    const float   angle    = (float)pos * rope.freq[i];
-    const float   turns    = rintf(angle * 0.15915494309189533577f);
-    const float   rem      = fmaf(-turns, 3.019915982909033e-7f,
-                             fmaf(-turns, 6.28318500518798828125f, angle));
     float sn, cs;
-    __sincosf(rem, &sn, &cs);
+    ds16_rope_sincos(pos, rope.freq[i], sn, cs);
 
     const float v0   = __bfloat162float(k_src[i]);
     const float v1   = __bfloat162float(k_src[i + 64u]);
@@ -3667,12 +3670,8 @@ ds16_qk_norm_rope_d128_kernel(
     }
 
     const int64_t pos   = (prefix_len_dev ? *prefix_len_dev : pos_offset) + (int64_t)tok;
-    const float   angle = (float)pos * rope.freq[i];
-    const float   turns = rintf(angle * 0.15915494309189533577f);
-    const float   rem   = fmaf(-turns, 3.019915982909033e-7f,
-                          fmaf(-turns, 6.28318500518798828125f, angle));
     float sn, cs;
-    __sincosf(rem, &sn, &cs);
+    ds16_rope_sincos(pos, rope.freq[i], sn, cs);
 
     const float v0 = __bfloat162float(ptr[i]);
     const float v1 = __bfloat162float(ptr[i + 64u]);
@@ -3750,12 +3749,8 @@ ds16_qk_norm_rope_d128_batch_kernel(
     const uint32_t s     = row / blk;
     const uint32_t tok   = row % blk;
     const int64_t  pos   = bparams->prefix_len[s] + (int64_t)tok;
-    const float    angle = (float)pos * rope.freq[i];
-    const float    turns = rintf(angle * 0.15915494309189533577f);
-    const float    rem   = fmaf(-turns, 3.019915982909033e-7f,
-                           fmaf(-turns, 6.28318500518798828125f, angle));
     float sn, cs;
-    __sincosf(rem, &sn, &cs);
+    ds16_rope_sincos(pos, rope.freq[i], sn, cs);
 
     const float v0 = __bfloat162float(ptr[i]);
     const float v1 = __bfloat162float(ptr[i + 64u]);
@@ -6699,20 +6694,40 @@ bool dspark16_commit_taps_session(
     const uint32_t hc4_k  = DSPARK16_HC_STREAMS * E;
 
     if (d_tokens != nullptr) {
-        ds16_store_tok_ring_kernel<<<(rows + 255u) >> 8, 256, 0, stream>>>(
-            st->d_tok_ring_sess[session_id], d_tokens, rows, start_pos, st->ring_slots);
+        /* Avoid WAW data race in ds16_store_tok_ring_kernel when rows > ring_slots (e.g. 512K..1M prefill):
+         * only the final min(rows, ring_slots) tokens survive in the power-of-2 ring buffer. */
+        const uint32_t tok_skip = (rows > st->ring_slots) ? (rows - st->ring_slots) : 0u;
+        const uint32_t tok_n    = rows - tok_skip;
+        ds16_store_tok_ring_kernel<<<(tok_n + 255u) >> 8, 256, 0, stream>>>(
+            st->d_tok_ring_sess[session_id], d_tokens + tok_skip,
+            tok_n, start_pos + (int64_t)tok_skip, st->ring_slots);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
 
-    for (uint32_t off = 0u; off < rows; off += kCtxChunkMax) {
-        const uint32_t nr = std::min(rows - off, kCtxChunkMax);
-        const __nv_bfloat16* tap_ptr = d_taps + (uint64_t)off * tap_k;
-        const __nv_bfloat16* hc4_ptr = (d_hc4 != nullptr) ? (d_hc4 + (uint64_t)off * hc4_k) : nullptr;
-        if (!ds16_enqueue_commit_chunk_fused(
-                st, session_id, tap_ptr, hc4_ptr, nr, start_pos + (int64_t)off, nullptr, nullptr, stream)) {
-            return false;
-        }
+    /* For long prefills (rows > ring_slots), preserve sink_pins [0..sink_pins) AND the final ring_slots
+     * window while skipping intermediate rows that would be overwritten in k_ring/v_ring. */
+    const uint32_t tail_skip = (rows > st->ring_slots) ? (rows - st->ring_slots) : 0u;
+    uint32_t sink_rows = 0u;
+    if (cfg.sink_pins > 0u && start_pos >= 0 && start_pos < (int64_t)cfg.sink_pins) {
+        const int64_t rem_sink = (int64_t)cfg.sink_pins - start_pos;
+        sink_rows = (uint32_t)std::min<int64_t>((int64_t)tail_skip, rem_sink);
     }
+    auto commit_range = [&](uint32_t r_begin, uint32_t r_end) -> bool {
+        for (uint32_t off = r_begin; off < r_end; off += kCtxChunkMax) {
+            const uint32_t nr = std::min(r_end - off, kCtxChunkMax);
+            const __nv_bfloat16* tap_ptr = d_taps + (uint64_t)off * tap_k;
+            const __nv_bfloat16* hc4_ptr = (d_hc4 != nullptr) ? (d_hc4 + (uint64_t)off * hc4_k) : nullptr;
+            if (!ds16_enqueue_commit_chunk_fused(
+                    st, session_id, tap_ptr, hc4_ptr, nr, start_pos + (int64_t)off, nullptr, nullptr, stream)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (sink_rows > 0u) {
+        if (!commit_range(0u, sink_rows)) return false;
+    }
+    if (!commit_range(tail_skip, rows)) return false;
 
     st->committed_len_sess[session_id] = start_pos + (int64_t)rows;
     if (session_id == 0u) st->committed_len = st->committed_len_sess[0];
