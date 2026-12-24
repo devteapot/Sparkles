@@ -7,9 +7,9 @@ Sparkles is a C++17 and CUDA 13.5 inference engine, HTTP/SSE server (`build/spar
 
 ## Supported models
 
-- **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer GDN/QSA MoE (21.7 GB NVFP4, 2.675 bpw trellis), 1M VMM KV, 27-layer ViT, DFlash2/DSpark24 Dual-Drafter, MTP, `.svec`. Weights: [`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+- **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer GDN/QSA MoE (21.7 GB NVFP4, 2.675 bpw trellis), 1M VMM KV/trim, 27-layer ViT, exact `top_p` AffQ4 + sampled DFlash2/DSpark24 Dual-Drafter, MTP, `.svec`. Weights: [`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 - **Inkling-2-Mini (`--arch inkling2`).** 30B-A3B looped hybrid SWA/Full MoE (24 physical, 48 logical layers), native SM121 NVFP4 and MXFP8 prefill, exact 2-stage Q2 greedy `lm_head`, 1M VMM FP8 KV, 23-layer CUDA ViT, adaptive Leviathan DSpark NVFP4. Weights: `thinkingmachines/Inkling-2-Mini`.
-- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). 4x-ILP sparse Dual-TMA MXFP4 MoE, WHT-16 MSE-NVFP4/MXFP8 dense (`chunk=8192` graphs), Q2/AffQ4 `lm_head`, 1M VMM FP8 KV/DSA (QMMA/pair-LDM verify, `8K+` MQ2), adaptive split-Q2 MTP (`k=4..7`, `c1..c8`) + `K=64` big-jump, 0-ULP GDP, Pixtral ViT (`--vision-fp8`), `.svec`.
+- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). 4x-ILP sparse Dual-TMA MXFP4 MoE, WHT-16 MSE-NVFP4/MXFP8 dense, Q2/AffQ4 `lm_head`, 1M VMM KV/GDP with live trim, lossless 256K to 1M DSA, exact sampled GPU MTP (`c1..c8`) and `K=64` big-jump, bucketed graphs, Pixtral ViT (`--vision-fp8`), `.svec`.
 - **Muse-Glimmer-1.5-30B (`--arch glimmer`).** 52-layer dense hybrid SWA/NoPE transformer (17.4 GB ModelOpt NVFP4), 2-term FA2 and Early-TMA prefill, Q2 greedy `lm_head`, optional `--kv-nvfp4` VMM KV, 50-layer ViT-G/14, Leviathan DFlash-2 NVFP4, suffix. Weights: `meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
 
 ## Headline performance on DGX Spark GB10
@@ -18,9 +18,9 @@ Measured uncontested on GB10 (`sm_121a`, 48 SMs, 119.6 GiB UMA, CUDA 13.5) at `t
 
 | Model | `c1` decode (tok/s) | Concurrent (tok/s) | Prefill (tok/s) | Memory / load | Quality and context |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 262.7 gm, 510.6 struct | c2 278.5, c4 409.3, c8 493.4; c32 949.3 | 12,991 (8K), 13,127 (32K), 12,918 (128K), 12,631 (256K) | 50.9 GB (1M c32), 8.1 s | 20/20 Fidelity, 32/32 hard, 24/24 needles, 1M |
+| **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 262.5 gm, 504.9 struct | c4 428.5, c8 493.4; c32 1,089.0/968.4; 11.91 s stag C4 | 13,203 (8K), 13,288 (32K), 13,099 (128K), 12,825 (256K), 11,585 (512K), 11,107 (1M) | 59.83 GB (80.5 GiB UMA, 1M c32) | 20/20 Fidelity, 32/32 hard, 24/24 needles, 1M |
 | **Inkling-2-Mini** (FP8 KV, INT8, DSpark) | 55.8 AR; 112.4 code/JSON, 64.7 prose (109.9/56.4 sampled) | c4 197.0, c8 226.6, c32 959.5 greedy / 478.0 sampled | 5,166 (8K), 4,541 (32K), 2,785 (128K), 2,030 (256K) | 19.6 GB (1M VMM, 79.6 GiB free) | 11/12 smoke (98.8), 12/12 needles (8K to 256K) |
-| **Mistral 5 Nano** (WHT16 NVFP4+MXFP8) | 68.1 AR; 103.7 code, 113.1 prose, 158.8 struct (123.1 gm, 201.5 edit) | c1 79.8, c2 132.5, c4 212.1, c8 323.3; 16.22 s stag C4 | 8,901 (8K), 8,875 (32K), 8,211 (128K), 7,140 (262K), 7,727 (4x128K) | 53.80 GiB boot (88.9 GiB UMA) | 12/12 smoke, +0.0071/+0.0047 NLL, 4 to 63 ms replay, 4x128K/1M |
+| **Mistral 5 Nano** (WHT16 NVFP4+MXFP8) | 68.1 AR; 102.9 code, 113.7 prose, 159.9 struct | c1 78.9, c2 131.6, c4 210.6, c8 321.8; c32 600.2/524.9; 16.18 s stag C4 | 8,859 (8K), 8,818 (32K), 8,176 (128K), 7,346 (262K), 6,309 (512K), 4,815 (1M) | 53.78 GB boot (92.0 GiB UMA) | 12/12 smoke, +0.0071/+0.0047 NLL, 4 to 64 ms replay, 4x128K/1M |
 | **Muse-Glimmer-1.5-30B** (NVFP4, DFlash-2) | 14.8 AR; DFlash-2+suffix 38.5 to 84.6 (63.8 mean) | c1 44.0, c4 69.1, c8 82.7, c16 98.6 | 2,602 (512), 2,457 (4K), 2,001 (32K) | 17.5 GiB (15.7 GiB `--kv-nvfp4`), 5.5 s | 12/12 smoke (56.0), 32K needle, ViT-G/14 |
 
 ## Quickstart

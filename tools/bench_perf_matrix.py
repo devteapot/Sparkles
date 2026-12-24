@@ -60,7 +60,7 @@ DEFAULT_MODES = (
 ARCH_DEFAULTS: dict[str, dict[str, Any]] = {
     "m5": {
         "display_name": "Mistral 5 Nano",
-        "kv_bytes_per_tok": 18000.0,
+        "kv_bytes_per_tok": 6400.0,
         "base_uma_gib": 58.0,
         "default_max_ctx": 1048576,
         "default_max_batch": 32,
@@ -68,7 +68,7 @@ ARCH_DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "qwen4": {
         "display_name": "Qwen4-35B-A3B",
-        "kv_bytes_per_tok": 16000.0,
+        "kv_bytes_per_tok": 7200.0,
         "base_uma_gib": 28.0,
         "default_max_ctx": 1048576,
         "default_max_batch": 32,
@@ -2368,7 +2368,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--kv-bytes-per-tok",
         type=float,
         default=None,
-        help="Override KV bytes/token estimator (defaults: m5=18000, qwen4=16000, or auto-calibrated from /health).",
+        help="Override KV bytes/token estimator (defaults: m5=6400, qwen4=7200, or auto-calibrated from /health).",
     )
     p.add_argument(
         "--base-uma-gib",

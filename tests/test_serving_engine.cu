@@ -8806,7 +8806,9 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(be.trim_calls >= 1u && be.trim_history.back() == 0u);
     }
 
-    /* 35D: short(256) warm replay threshold (ckpt_nminus1_chat_min_tokens == 192u) */
+    /* 35D: short(256) warm replay threshold (ckpt_nminus1_chat_min_tokens == 192u)
+     * Covers BOTH multi-turn chat (non-empty turn_checkpoints) AND 1-message chat / raw prompts
+     * (empty turn_checkpoints): 256t hits 255/256 cached while 128t stays completely unsplit. */
     {
         MockStage3ABackend be(1024u, 16u, 4096u);
         SchedulerConfig scfg{};
@@ -8814,7 +8816,7 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         scfg.uma_evict_min_free_gib = 0.0;
         SparklesScheduler sched(&be, scfg);
 
-        /* 256-token chat prompt (>= 192u): MUST save N-1=255 checkpoint & replay with 255 cached! */
+        /* 1) 256-token multi-turn chat prompt (>= 192u): MUST save N-1=255 checkpoint & replay with 255 cached! */
         RequestSpec r256{};
         r256.prompt_tokens.resize(256u);
         for (uint32_t i = 0u; i < 256u; ++i) r256.prompt_tokens[i] = (int32_t)(100u + (i % 500u));
@@ -8841,7 +8843,34 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         assert(c2 == 255u);
         assert(sched.stats(false).total_prefill_tokens - pref_before == 1ull);
 
-        /* 128-token tiny chat prompt (< 192u): MUST NOT split at N-1=127 */
+        /* 2) 256-token 1-message / raw prompt (turn_checkpoints.empty(), >= 192u): MUST ALSO save N-1=255 & replay with 255 cached! */
+        be.saved_positions.clear();
+        RequestSpec r256_raw{};
+        r256_raw.prompt_tokens.resize(256u);
+        for (uint32_t i = 0u; i < 256u; ++i) r256_raw.prompt_tokens[i] = (int32_t)(2000u + (i % 500u));
+        r256_raw.max_tokens = 4u;
+        r256_raw.ignore_eos = true;
+
+        auto hr1 = sched.submit(r256_raw);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> or1 = collect_tokens(hr1);
+        assert(or1.size() == 4u);
+        bool saw_255_raw = false;
+        for (uint32_t sp_pos : be.saved_positions) {
+            if (sp_pos == 255u) saw_255_raw = true;
+        }
+        assert(saw_255_raw);
+
+        const uint64_t pref_before_raw = sched.stats(false).total_prefill_tokens;
+        auto hr2 = sched.submit(r256_raw);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t cr2 = 0u;
+        const std::vector<int32_t> or2 = collect_tokens(hr2, &cr2);
+        assert(or2 == or1);
+        assert(cr2 == 255u);
+        assert(sched.stats(false).total_prefill_tokens - pref_before_raw == 1ull);
+
+        /* 3) 128-token tiny multi-turn chat prompt (< 192u): MUST NOT split at N-1=127 */
         be.saved_positions.clear();
         RequestSpec r128{};
         r128.prompt_tokens.resize(128u);
@@ -8855,10 +8884,24 @@ static void test_stage3a_scheduler_vmm_and_lazy_snapshots() {
         for (uint32_t sp_pos : be.saved_positions) {
             assert(sp_pos != 127u);
         }
+
+        /* 4) 128-token tiny 1-message / raw prompt (turn_checkpoints.empty(), < 192u): MUST stay unsplit */
+        be.saved_positions.clear();
+        RequestSpec r128_raw{};
+        r128_raw.prompt_tokens.resize(128u);
+        for (uint32_t i = 0u; i < 128u; ++i) r128_raw.prompt_tokens[i] = (int32_t)(3000u + (i % 500u));
+        r128_raw.max_tokens = 2u;
+        r128_raw.ignore_eos = true;
+        auto h4 = sched.submit(r128_raw);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h4).size() == 2u);
+        for (uint32_t sp_pos : be.saved_positions) {
+            assert(sp_pos >= 128u); /* Only post-decode archive (>= 128), zero mid-prompt split! */
+        }
     }
 
     printf("  PASS (35A solo=8192/concurrent=1024/explicit=512/env=1536; 35B min-heap compaction + idle VMM trim; "
-           "35C 0-at-boot lazy snapshots + UMA eviction; 35D short(256) N-1 replay 255/256 cached!)\n");
+           "35C 0-at-boot lazy snapshots + UMA eviction; 35D short(256) 1-msg + multi-turn N-1 replay 255/256 cached!)\n");
 }
 
 /* ============================================================================
