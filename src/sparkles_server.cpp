@@ -1858,11 +1858,10 @@ static void handle_stats(int fd, const ServerContext& ctx) {
 }
 
 static void handle_models(int fd, const ServerContext& ctx) {
-    std::ostringstream oss;
-    oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape(ctx.model_name)
-        << ",\"object\":\"model\",\"created\":" << ctx.created_ts
-        << ",\"owned_by\":\"sparkles\"}]}";
-    send_json_response(fd, 200, "OK", oss.str());
+    const uint32_t max_ctx = ctx.backend ? ctx.backend->caps().max_ctx : 0u;
+    send_json_response(
+        fd, 200, "OK",
+        proto::format_openai_models_list(ctx.model_name, ctx.created_ts, max_ctx));
 }
 
 static bool has_nonempty_field(const JsonValue& obj, const char* key) {

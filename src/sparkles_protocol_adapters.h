@@ -2666,5 +2666,29 @@ struct ResponsesSseState {
     }
 };
 
+/* Format OpenAI-compatible GET /v1/models response with top-level context-window metadata
+ * (vLLM/SGLang `max_model_len`, llama.cpp/OpenRouter `context_length`, and `context_window`). */
+static inline std::string format_openai_models_list(const std::string& model_name,
+                                                    int64_t created_ts,
+                                                    uint32_t max_ctx) {
+    std::string out;
+    out.reserve(model_name.size() + 192u);
+    out += "{\"object\":\"list\",\"data\":[{\"id\":";
+    append_json_str(out, model_name);
+    out += ",\"object\":\"model\",\"created\":";
+    append_i64(out, created_ts);
+    out += ",\"owned_by\":\"sparkles\"";
+    if (max_ctx > 0u) {
+        out += ",\"max_model_len\":";
+        append_u32(out, max_ctx);
+        out += ",\"context_length\":";
+        append_u32(out, max_ctx);
+        out += ",\"context_window\":";
+        append_u32(out, max_ctx);
+    }
+    out += "}]}";
+    return out;
+}
+
 } /* namespace proto */
 } /* namespace sparkles */

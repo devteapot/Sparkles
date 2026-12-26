@@ -1097,6 +1097,46 @@ int main() {
         assert(sse_out.find("\"output_tokens_details\":{\"reasoning_tokens\":9}") != std::string::npos);
     }
 
+    /* Test 6: Real C++ proto::format_openai_models_list context-window reporting */
+    {
+        const std::string body = proto::format_openai_models_list("Qwen4-35B-A3B", 1700000000LL, 1048576u);
+        JsonValue root;
+        std::string jerr;
+        assert(JsonParser::parse(body, root, &jerr));
+        assert(root.get("object") && root.get("object")->sval == "list");
+        const JsonValue* data = root.get("data");
+        assert(data && data->is_array() && data->arr.size() == 1u);
+        const JsonValue& card = data->arr[0];
+        assert(card.get("id") && card.get("id")->sval == "Qwen4-35B-A3B");
+        assert(card.get("object") && card.get("object")->sval == "model");
+        assert(card.get("owned_by") && card.get("owned_by")->sval == "sparkles");
+        int64_t iv = 0;
+        assert(card.get("created") && card.get("created")->try_int64(iv) && iv == 1700000000LL);
+        assert(card.get("max_model_len") && card.get("max_model_len")->try_int64(iv) && iv == 1048576LL);
+        assert(card.get("context_length") && card.get("context_length")->try_int64(iv) && iv == 1048576LL);
+        assert(card.get("context_window") && card.get("context_window")->try_int64(iv) && iv == 1048576LL);
+
+        /* Escaping + custom max_ctx */
+        const std::string esc_body = proto::format_openai_models_list("Model \"A\" \\ B", 42LL, 8192u);
+        JsonValue esc_root;
+        assert(JsonParser::parse(esc_body, esc_root, &jerr));
+        const JsonValue& esc_card = esc_root.get("data")->arr[0];
+        assert(esc_card.get("id")->sval == "Model \"A\" \\ B");
+        assert(esc_card.get("max_model_len")->try_int64(iv) && iv == 8192LL);
+        assert(esc_card.get("context_length")->try_int64(iv) && iv == 8192LL);
+        assert(esc_card.get("context_window")->try_int64(iv) && iv == 8192LL);
+
+        /* max_ctx == 0 omits context-window fields cleanly */
+        const std::string zero_body = proto::format_openai_models_list("Unknown-Ctx", 100LL, 0u);
+        JsonValue zero_root;
+        assert(JsonParser::parse(zero_body, zero_root, &jerr));
+        const JsonValue& zero_card = zero_root.get("data")->arr[0];
+        assert(zero_card.get("id")->sval == "Unknown-Ctx");
+        assert(zero_card.get("max_model_len") == nullptr);
+        assert(zero_card.get("context_length") == nullptr);
+        assert(zero_card.get("context_window") == nullptr);
+    }
+
     printf("CPU_SCHEDULER_AND_ADAPTER_UNIT_TESTS_OK\n");
     return 0;
 }
@@ -1137,6 +1177,7 @@ int main() {
         '\\"spec_solo_mtp_steps\\":',
         '\\"spec_suffix_steps\\":',
         'c.reasoning_toks',
+        'proto::format_openai_models_list(',
     ):
         assert needle in server_src, f"Missing expected usage/telemetry wiring {needle!r} in src/sparkles_server.cpp"
     print("  [PASS] sparkles_server.cpp wires completion_tokens_details.reasoning_tokens & spec_solo_mtp/suffix telemetry")
