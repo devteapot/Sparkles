@@ -1409,7 +1409,14 @@ def main() -> int:
 
         models = http_get_json(f"{base}/v1/models")
         assert models["object"] == "list" and len(models["data"]) == 1
-        print(f"  [2] /v1/models OK: {models['data'][0]['id']}")
+        model_card = models["data"][0]
+        assert model_card["max_model_len"] == 8192, f"Bad /v1/models max_model_len: {model_card}"
+        assert model_card["context_length"] == 8192, f"Bad /v1/models context_length: {model_card}"
+        assert model_card["context_window"] == 8192, f"Bad /v1/models context_window: {model_card}"
+        print(
+            f"  [2] /v1/models OK: {model_card['id']} "
+            f"(max_model_len={model_card['max_model_len']})"
+        )
 
         # 3. Single-user streaming SSE with <think> separation
         r1 = http_post_sse(f"{base}/v1/chat/completions", {

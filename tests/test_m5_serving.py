@@ -375,6 +375,13 @@ def run_suite(
 
             models = http_get_json(f"{base}/v1/models")
             assert models.get("object") == "list" and len(models.get("data") or []) >= 1, f"Bad /v1/models: {models}"
+            model_card = models["data"][0]
+            expected_ctx = int(health0["max_ctx"])
+            assert expected_ctx > 0, f"Bad /health max_ctx: {health0}"
+            for ctx_key in ("max_model_len", "context_length", "context_window"):
+                assert model_card.get(ctx_key) == expected_ctx, (
+                    f"Expected /v1/models {ctx_key}=={expected_ctx}, got {model_card}"
+                )
             return {
                 "model_arch": health0["model_arch"],
                 "m5_variant": health0["m5_variant"],
