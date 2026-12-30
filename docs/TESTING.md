@@ -197,6 +197,9 @@ Mistral 5 Nano live suites:
 ```bash
 # 11/11 live serving certification: /health, [THINK] separation, SSE, prefix cache, batched MTP, Mistral V15 tools, transactional EOS cache hit, ignore_eos=true (lazy=0)
 python3 tests/test_m5_serving.py --server build/sparkles_server --model models/Mistral-5-Nano
+# Optional: restore a reasoning-stripped follow-up across a clean restart.
+# Set TMPDIR on the target disk. Three sequential launches; allow 4 GiB spare.
+python3 tests/test_m5_disk_restart.py --server build/sparkles_server --model models/Mistral-5-Nano
 
 # Multi-slot 4x128K simultaneous uncached retrieval (65.99 s, 7,760 tok/s, 4/4 exact, 0 leakage, peak_gpu=57.09 GB, peak_uma=83.16 GiB, lazy=0, SIGTERM rc=0)
 python3 tests/test_m5_concurrent_128k.py --server build/sparkles_server --model models/Mistral-5-Nano
