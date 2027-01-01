@@ -2194,6 +2194,7 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             if (!emitted_tools_and_settings) {
                 emitted_tools_and_settings = true;
                 if (!opts.tools_json.empty()) {
+                    const size_t tools_start = rc.token_ids.size();
                     std::string tools_arr = "[";
                     for (size_t i = 0u; i < opts.tools_json.size(); ++i) {
                         if (i > 0u) tools_arr += ", ";
@@ -2203,6 +2204,13 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
                     if (!emit_proto(id_begin_tools, "[AVAILABLE_TOOLS]")) return rc;
                     if (!emit_data(tools_arr, true)) return rc;
                     if (!emit_proto(id_end_tools, "[/AVAILABLE_TOOLS]")) return rc;
+                    /* Keep large catalogs reusable when settings or user text change.
+                     * Skip small blocks to avoid an extra prefill split and cache entry. */
+                    if (rc.token_ids.size() - tools_start >= 512u) {
+                        rc.turn_token_offsets.push_back((uint32_t)rc.token_ids.size());
+                        rc.turn_byte_offsets.push_back((uint32_t)rc.rendered_bytes.size());
+                        rc.turn_vis_offsets.push_back((uint32_t)rc.visible_bytes.size());
+                    }
                 }
                 const bool emit_json_schema =
                     has_model_settings_json_schema_ && !opts.response_format_json_schema.empty();
