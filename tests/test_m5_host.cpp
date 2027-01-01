@@ -443,12 +443,40 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
           pos_set1 + 1u == pos_inst0 && pos_inst0 < pos_inst1,
           "V15 block order must be <s> [SYSTEM_PROMPT] [AVAILABLE_TOOLS] [MODEL_SETTINGS] [INST]");
     /* Turn prefix-cache offsets must NEVER include a bare 1-token <s> (BOS) checkpoint;
-     * for [system, user], only the post-[/SYSTEM_PROMPT] boundary (pos_tool0 > 1) is emitted. */
+     * for this small tool, only the post-[/SYSTEM_PROMPT] boundary (pos_tool0 > 1) is emitted. */
     CHECK(rc.turn_token_offsets.size() == 1u && rc.turn_token_offsets[0] == (uint32_t)pos_tool0 &&
           rc.turn_token_offsets[0] > 1u &&
           rc.turn_byte_offsets.size() == rc.turn_token_offsets.size() &&
           rc.turn_vis_offsets.size() == rc.turn_token_offsets.size(),
           "V15 [system, user] turn_token_offsets must skip 1-token BOS and mark post-system boundary");
+
+    /* Pad the tool name with single-byte tokens in this fixture. The block
+     * length includes both control tokens, but not the system message. */
+    const size_t small_block = pos_set0 - pos_tool0;
+    CHECK(small_block < 511u, "expected a short lookup definition");
+    for (size_t length : {511u, 512u}) {
+        auto catalog = opts;
+        auto& spec = catalog.tools_json.front();
+        spec.insert(spec.find("lookup"), length - small_block, 'x');
+        const auto chat = tok.apply_chat_template({sys, usr}, catalog);
+        const size_t end = pos_tool0 + length;
+        CHECK(chat.token_ids.size() > end && chat.token_ids[end - 1] == tok.id_end_tools &&
+              chat.token_ids[end] == tok.id_begin_settings, "tool block must precede settings");
+        const size_t anchors = length == 512u ? 2u : 1u;
+        CHECK(chat.turn_token_offsets.size() == anchors && chat.turn_byte_offsets.size() == anchors &&
+              chat.turn_vis_offsets.size() == anchors && chat.turn_token_offsets.front() == pos_tool0,
+              "only large tool blocks should add a second checkpoint");
+        if (length == 512u) {
+            const auto prefix = tok.apply_chat_template({sys, usr}, catalog, end);
+            CHECK(chat.turn_token_offsets.back() == end &&
+                  chat.turn_byte_offsets.back() == prefix.rendered_bytes.size() &&
+                  chat.turn_vis_offsets.back() == prefix.visible_bytes.size(),
+                  "all three offsets must end immediately after [/AVAILABLE_TOOLS]");
+            const auto partial = tok.apply_chat_template({sys, usr}, catalog, end - 1u);
+            CHECK(partial.truncated_by_limit && partial.turn_token_offsets.size() == 1u,
+                  "an incomplete tool block must not be checkpointed");
+        }
+    }
 
     /* Discrepancy 2: Exact Python json.dumps spacing in [MODEL_SETTINGS] */
     const std::vector<int32_t> got_settings_toks(
